@@ -26,6 +26,8 @@ nonisolated struct HistoryRevertData: Sendable {
     let snapshots: [FileSnapshot]
     let renames: [HistoryRename]
     let after: [String: HistoryAfterState]
+    /// Items the change moved to the Trash; reverting puts them back from there.
+    var trashed: [TrashedItem] = []
 }
 
 /// Persists the sync history: `index.json` with all entries, plus one folder per entry with
@@ -98,10 +100,11 @@ actor HistoryStore {
             let url = URL(fileURLWithPath: snapshot.path)
             switch snapshot.kind {
             case .file:
-                guard let blob = snapshot.blob,
-                      let contents = try? Data(contentsOf: entryFolder.appending(path: "blobs").appending(path: blob))
-                else { return nil }
-                snapshots.append(FileSnapshot(url: url, state: .file(contents, permissions: snapshot.permissions)))
+                guard let blob = snapshot.blob else { return nil }
+                let blobURL = entryFolder.appending(path: "blobs").appending(path: blob)
+                guard let attributes = try? FileManager.default.attributesOfItem(atPath: blobURL.path(percentEncoded: false)) else { return nil }
+                let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                snapshots.append(FileSnapshot(url: url, state: .file(BackupBlob(url: blobURL, size: size), permissions: snapshot.permissions)))
             case .symlink:
                 snapshots.append(FileSnapshot(url: url, state: .symlink(destination: snapshot.symlinkDestination ?? "")))
             case .directory:
@@ -110,7 +113,7 @@ actor HistoryStore {
                 snapshots.append(FileSnapshot(url: url, state: .missing))
             }
         }
-        return HistoryRevertData(snapshots: snapshots, renames: manifest.renames, after: manifest.after)
+        return HistoryRevertData(snapshots: snapshots, renames: manifest.renames, after: manifest.after, trashed: manifest.trashed ?? [])
     }
 
     func totalBackupBytes() -> Int64 {
@@ -121,12 +124,12 @@ actor HistoryStore {
 
     /// Stores an entry with its backups (`nil` snapshots means no backup could be kept) and
     /// returns the stored version.
-    func record(_ entry: HistoryEntry, snapshots: [FileSnapshot]?, renames: [HistoryRename]) -> HistoryEntry {
+    func record(_ entry: HistoryEntry, snapshots: [FileSnapshot]?, renames: [HistoryRename], trashed: [TrashedItem] = []) -> HistoryEntry {
         var entry = entry
         var entries = entries()
         if let snapshots {
             do {
-                entry.backupBytes = try writeBackup(for: entry.id, snapshots: snapshots, renames: renames)
+                entry.backupBytes = try writeBackup(for: entry.id, snapshots: snapshots, renames: renames, trashed: trashed)
                 entry.hasBackup = true
             } catch {
                 Self.logger.error("Couldn’t store history backup: \(error.localizedDescription, privacy: .public)")
@@ -170,6 +173,8 @@ actor HistoryStore {
         var snapshots: [Snapshot]
         var renames: [HistoryRename]
         var after: [String: HistoryAfterState]
+        /// Missing in manifests written by 1.0.
+        var trashed: [TrashedItem]?
     }
 
     /// Decodes a value or, when it can't, nothing (instead of failing the whole array).
@@ -193,8 +198,9 @@ actor HistoryStore {
         return decoder
     }
 
-    /// Writes the previous contents and the after-state of every touched path.
-    private func writeBackup(for id: UUID, snapshots: [FileSnapshot], renames: [HistoryRename]) throws -> Int64 {
+    /// Writes the previous contents (clones of the undo backups on APFS) and the after-state
+    /// of every touched path.
+    private func writeBackup(for id: UUID, snapshots: [FileSnapshot], renames: [HistoryRename], trashed: [TrashedItem]) throws -> Int64 {
         let fileManager = FileManager()
         let entryFolder = folder(for: id)
         let blobs = entryFolder.appending(path: "blobs", directoryHint: .isDirectory)
@@ -205,10 +211,10 @@ actor HistoryStore {
         for (index, snapshot) in snapshots.enumerated() {
             let path = snapshot.url.path(percentEncoded: false)
             switch snapshot.state {
-            case .file(let data, let permissions):
+            case .file(let blob, let permissions):
                 let name = "\(index)"
-                try data.write(to: blobs.appending(path: name))
-                bytes += Int64(data.count)
+                try FileManagerService.cloneOrCopy(from: blob.url, to: blobs.appending(path: name))
+                bytes += blob.size
                 records.append(.init(path: path, kind: .file, blob: name, permissions: permissions, symlinkDestination: nil))
             case .symlink(let destination):
                 records.append(.init(path: path, kind: .symlink, blob: nil, permissions: nil, symlinkDestination: destination))
@@ -223,7 +229,7 @@ actor HistoryStore {
         for path in records.map(\.path) + renames.flatMap({ [$0.from, $0.to] }) {
             after[path] = HistoryAfterState.current(at: path)
         }
-        let manifest = Manifest(snapshots: records, renames: renames, after: after)
+        let manifest = Manifest(snapshots: records, renames: renames, after: after, trashed: trashed.isEmpty ? nil : trashed)
         try Self.encoder.encode(manifest).write(to: entryFolder.appending(path: "manifest.json"), options: .atomic)
         return bytes
     }

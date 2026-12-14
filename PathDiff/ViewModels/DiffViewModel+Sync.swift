@@ -16,14 +16,26 @@ private final class UndoPayload<Value> {
 /// What an undo puts back: the state before a write, plus the state right after it of the
 /// paths the write created, so undo can tell whether they were edited since.
 private struct UndoStep {
-    let snapshots: [FileSnapshot]
+    var snapshots: [FileSnapshot]
     var created: [URL: HistoryAfterState] = [:]
+    /// Items the write moved to the Trash: undo moves them back.
+    var trashed: [TrashedItem] = []
+    /// Set on the redo of a trash: these items go to the Trash again.
+    var toTrash: [URL] = []
+}
+
+/// What a write did, for undo and the history.
+nonisolated struct FileOperationResult: Sendable {
+    /// The state before the write; `nil` when it was too large to back up.
+    var snapshots: [FileSnapshot]?
+    var trashed: [TrashedItem] = []
 }
 
 /// A write that failed after it may already have changed files. It carries the state
 /// captured before the write, so what was done can still be undone and reverted.
 nonisolated struct PartialWriteError: LocalizedError {
     let snapshots: [FileSnapshot]?
+    var trashed: [TrashedItem] = []
     let underlying: any Error
 
     var errorDescription: String? { underlying.localizedDescription }
@@ -77,6 +89,7 @@ extension DiffViewModel {
     /// Copies files, or every differing item inside folders, to the other side.
     func copy(_ nodes: [DiffNode], direction: SyncDirection) {
         guard let leftRoot = leftFolderURL, let rightRoot = rightFolderURL, !isPerformingFileOperation, !nodes.isEmpty else { return }
+        guard requireWriteAccess() else { return }
         let plan = SyncPlanner.plan(for: nodes, direction: direction, leftRoot: leftRoot, rightRoot: rightRoot)
         let single = nodes.count == 1 ? nodes[0].name : nil
         let count = nodes.count
@@ -102,7 +115,9 @@ extension DiffViewModel {
             side: direction.destination
         )
         // Undo backs up the replaced files; beyond the limit there is no undo, so ask first.
-        let isUndoable = plan.replacedBytes <= FileManagerService.undoSnapshotLimit
+        // Clones (APFS) are free, so there is no limit then.
+        let destinationRoot = direction.destination == .left ? leftRoot : rightRoot
+        let isUndoable = plan.replacedBytes <= FileManagerService.undoSnapshotLimit || fileService.clonesBackups(of: destinationRoot)
         let isSingleFile = nodes.count == 1 && !nodes[0].isDirectory && plan.fileCount == 1
         guard !isSingleFile || !isUndoable else {
             executeSyncPlan(plan, actionName: actionName, history: history)
@@ -157,7 +172,7 @@ extension DiffViewModel {
     func moveToTrash(_ nodes: [DiffNode], side: Side) {
         let targets = nodes.filter { $0.exists(on: side) }
         let urls = targets.compactMap { $0.url(on: side) }
-        guard !urls.isEmpty, !isPerformingFileOperation else { return }
+        guard !urls.isEmpty, !isPerformingFileOperation, requireWriteAccess() else { return }
         let service = fileService
         let single = targets.count == 1 ? targets[0].name : nil
         let count = targets.count
@@ -180,11 +195,8 @@ extension DiffViewModel {
             confirmTitle: String(localized: "Move to Trash"),
             isDestructive: true
         ) { [weak self] in
-            self?.performFileOperation(actionName: String(localized: "Move to Trash"), refreshPaths: Set(targets.map(\.relativePath)), history: history) {
-                // Back up the contents first, so the trash can be undone or reverted.
-                let snapshots = try await service.capture(urls.flatMap(FileManagerService.treeURLs(at:)))
-                try await PartialWriteError.wrapping(snapshots) { try await service.moveToTrash(urls) }
-                return snapshots
+            self?.performTrackedFileOperation(actionName: String(localized: "Move to Trash"), refreshPaths: Set(targets.map(\.relativePath)), history: history) {
+                try await service.trashWithBackup(urls)
             }
         }
     }
@@ -194,7 +206,7 @@ extension DiffViewModel {
     /// Renames the item on `side` so both trees have it at the same path: on the right the
     /// right item moves to the left path; on the left the left item moves to the right path.
     func applyMove(_ match: MoveMatch, on side: Side) {
-        guard let root = folderURL(for: side), !isPerformingFileOperation else { return }
+        guard let root = folderURL(for: side), !isPerformingFileOperation, requireWriteAccess() else { return }
         let (from, to) = side == .right ? (match.rightPath, match.leftPath) : (match.leftPath, match.rightPath)
         let source = root.appending(path: from)
         let destination = root.appending(path: to)
@@ -278,7 +290,6 @@ extension DiffViewModel {
 
     // MARK: - Operations and snapshot undo
 
-    /// Runs a write, registers undo with the captured snapshots and refreshes affected nodes.
     /// Runs a write, records it in the history, registers undo with the captured snapshots
     /// (the state before the write) and refreshes affected nodes. `completion` receives
     /// whether the operation succeeded.
@@ -291,15 +302,37 @@ extension DiffViewModel {
         completion: ((Error?) -> Void)? = nil,
         operation: @escaping () async throws -> [FileSnapshot]?
     ) {
+        performTrackedFileOperation(
+            actionName: actionName, refreshPaths: refreshPaths, undoable: undoable, history: historyContext,
+            reportsErrors: reportsErrors, completion: completion
+        ) {
+            FileOperationResult(snapshots: try await operation())
+        }
+    }
+
+    /// `performFileOperation` for writes that also move items to the Trash.
+    func performTrackedFileOperation(
+        actionName: String,
+        refreshPaths: Set<String>,
+        undoable: Bool = true,
+        history historyContext: HistoryContext? = nil,
+        reportsErrors: Bool = true,
+        completion: ((Error?) -> Void)? = nil,
+        operation: @escaping () async throws -> FileOperationResult
+    ) {
         enqueueFileOperation { [self] in
             var failure: Error?
             /// Records the write and makes it undoable; also after a partial failure, so files
             /// that were already changed can be put back.
-            @MainActor func finish(_ snapshots: [FileSnapshot]?) async {
-                let historyID = historyContext.flatMap { recordHistory($0, snapshots: snapshots) }
+            @MainActor func finish(_ result: FileOperationResult) async {
+                // Trashed items come back from the Trash, so they need no backup to be undone.
+                var snapshots = result.snapshots
+                if snapshots == nil, !result.trashed.isEmpty { snapshots = [] }
+                let historyID = historyContext.flatMap { recordHistory($0, snapshots: snapshots, trashed: result.trashed) }
                 if undoable, let snapshots {
                     let created = await FileManagerService.createdStates(of: snapshots)
-                    registerUndo(restoring: UndoStep(snapshots: snapshots, created: created), refreshPaths: refreshPaths, actionName: actionName, historyID: historyID)
+                    let step = UndoStep(snapshots: snapshots, created: created, trashed: result.trashed)
+                    registerUndo(restoring: step, refreshPaths: refreshPaths, actionName: actionName, historyID: historyID)
                 }
             }
             do {
@@ -307,7 +340,7 @@ extension DiffViewModel {
             } catch {
                 var error = error
                 if let partial = error as? PartialWriteError {
-                    await finish(partial.snapshots)
+                    await finish(FileOperationResult(snapshots: partial.snapshots, trashed: partial.trashed))
                     error = partial.underlying
                 }
                 failure = error
@@ -322,7 +355,7 @@ extension DiffViewModel {
     }
 
     /// Adds an operation to the sync history and returns its entry ID.
-    private func recordHistory(_ context: HistoryContext, snapshots: [FileSnapshot]?) -> UUID? {
+    private func recordHistory(_ context: HistoryContext, snapshots: [FileSnapshot]?, trashed: [TrashedItem] = []) -> UUID? {
         guard let left = leftFolderURL, let right = rightFolderURL else { return nil }
         let items = context.items ?? (snapshots ?? []).compactMap { snapshot -> HistoryItem? in
             if case .directory = snapshot.state { return nil }
@@ -333,7 +366,9 @@ extension DiffViewModel {
             HistoryDraft(kind: context.kind, title: context.title, direction: context.direction, items: items),
             leftRoot: left,
             rightRoot: right,
-            snapshots: snapshots
+            snapshots: snapshots,
+            trashed: trashed,
+            accessURLs: leftFileURL.flatMap { left in rightFileURL.map { (left, $0) } }
         )
     }
 
@@ -385,10 +420,21 @@ extension DiffViewModel {
         let service = fileService
         enqueueFileOperation { [self] in
             do {
-                let current = try await service.capture(step.snapshots.map(\.url), limit: .max) ?? []
-                inverse.value = UndoStep(snapshots: current)
-                try await service.restore(step.snapshots, created: step.created)
-                inverse.value?.created = await FileManagerService.createdStates(of: current)
+                if !step.toTrash.isEmpty {
+                    // Redo of a trash: to the Trash again.
+                    let result = try await service.trashWithBackup(step.toTrash)
+                    inverse.value = UndoStep(snapshots: result.snapshots ?? [], trashed: result.trashed)
+                } else if !step.trashed.isEmpty {
+                    // Undo of a trash: back from the Trash (or from the backup when it was emptied).
+                    inverse.value = UndoStep(snapshots: [], toTrash: step.trashed.map(\.originalURL))
+                    try await service.restore(step.snapshots, created: step.created, trashed: step.trashed)
+                } else {
+                    // Without a backup of the current state (too large to copy) there's no redo.
+                    let current = try await service.capture(step.snapshots.map(\.url), limit: FileManagerService.redoSnapshotLimit)
+                    inverse.value = current.map { UndoStep(snapshots: $0) }
+                    try await service.restore(step.snapshots, created: step.created)
+                    if let current { inverse.value?.created = await FileManagerService.createdStates(of: current) }
+                }
                 if let historyID { history.setState(historyID, state) }
             } catch {
                 alert = AlertMessage(title: String(localized: "Couldn’t Undo “\(actionName)”"), message: error.localizedDescription)

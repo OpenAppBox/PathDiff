@@ -79,9 +79,32 @@ struct BackupComparisonTests {
         #expect(quickMoves.byLeftPath["2023/Trip/clip.mov"]?.rightPath == "Videos/Trip 2023/clip.mov")
         #expect(quickMoves.byLeftPath["2023/Trip/clip.mov"]?.isExact == true)
 
-        // Read for real, the contents differ: still paired, as an edited video.
+        // Read for real, the contents differ and neither is a playable video: a shared name
+        // alone says too little, so they aren't paired (a mirror would otherwise replace one
+        // with the other).
         let fullMoves = try await scanner.detectMoves(in: nodes, method: .contents)
-        #expect(fullMoves.byLeftPath["2023/Trip/clip.mov"]?.isExact == false)
+        #expect(fullMoves.byLeftPath["2023/Trip/clip.mov"] == nil)
+    }
+
+    @Test func editedVideosArePairedOnlyWhenLengthAndRecordingDateMatch() async throws {
+        let fixture = try FolderFixture()
+        // The same recording, color-graded: same length and recording date.
+        try Movie.write(to: fixture.url(.left, "2023/Trip/clip.mov"), seconds: 1, codec: .h264, width: 160, height: 90, seed: 1, taken: referenceDate, edited: false)
+        try Movie.write(to: fixture.url(.right, "Videos/Trip 2023/clip.mov"), seconds: 1, codec: .h264, width: 160, height: 90, seed: 1, taken: referenceDate, edited: true)
+        // Two different recordings that share a camera's file name.
+        try Movie.write(to: fixture.url(.left, "2023/Beach/MVI_0001.mov"), seconds: 1, codec: .h264, width: 160, height: 90, seed: 2, taken: referenceDate, edited: false)
+        try Movie.write(to: fixture.url(.right, "2024/Hike/MVI_0001.mov"), seconds: 1, codec: .h264, width: 160, height: 90, seed: 3, taken: referenceDate.addingTimeInterval(86_400 * 300), edited: false)
+        // Same date, different length.
+        try Movie.write(to: fixture.url(.left, "a/take.mov"), seconds: 1, codec: .h264, width: 160, height: 90, seed: 4, taken: referenceDate, edited: false)
+        try Movie.write(to: fixture.url(.right, "b/take.mov"), seconds: 3, codec: .h264, width: 160, height: 90, seed: 4, taken: referenceDate, edited: false)
+
+        let scanner = FolderScanner(cacheDirectory: nil)
+        let nodes = try await scanner.scan(leftRoot: fixture.left, rightRoot: fixture.right, rules: rules, options: DiffOptions()).nodes
+        let moves = try await scanner.detectMoves(in: nodes)
+        #expect(moves.byLeftPath["2023/Trip/clip.mov"]?.rightPath == "Videos/Trip 2023/clip.mov")
+        #expect(moves.byLeftPath["2023/Trip/clip.mov"]?.isExact == false)
+        #expect(moves.byLeftPath["2023/Beach/MVI_0001.mov"] == nil)
+        #expect(moves.byLeftPath["a/take.mov"] == nil)
     }
 
     @Test func editedMediaWithAUniqueNameIsPairedAcrossFolders() async throws {
@@ -103,7 +126,7 @@ struct BackupComparisonTests {
         let moves = try await scanner.detectMoves(in: nodes)
         #expect(moves.byLeftPath["Photos/2022/IMG_0420.JPG"]?.rightPath == "Edited/IMG_0420.JPG")
         #expect(moves.byLeftPath["Photos/2022/IMG_0420.JPG"]?.isExact == false)
-        #expect(moves.byLeftPath["Photos/song.mp3"]?.rightPath == "Music/song.mp3")
+        #expect(moves.byLeftPath["Photos/song.mp3"] == nil, "not playable audio: a shared name alone isn't enough")
         #expect(moves.byLeftPath["a/data.bin"] == nil)
         #expect(moves.byRightPath["all/DSC_0001.JPG"] == nil)
     }

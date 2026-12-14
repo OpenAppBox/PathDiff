@@ -15,6 +15,10 @@ struct DiffMinimap: View {
     let lines: [LineDiff]
     let currentHunk: Int?
     let tracker: ScrollTracker
+    /// The number of changes, for VoiceOver.
+    let changeCount: Int
+    /// VoiceOver's adjust action: +1 for the next change, -1 for the previous one.
+    let onStep: (Int) -> Void
     let onScrub: (Double) -> Void
 
     /// At most this many points per line; short files don't stretch to fill the height.
@@ -37,7 +41,22 @@ struct DiffMinimap: View {
         }
         .background(DiffPalette.gutterBackground)
         .help("Minimap — click or drag to scroll")
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Minimap")
+        .accessibilityValue(changeCount == 0
+            ? String(localized: "No Changes")
+            : String(localized: "\(changeCount) changes"))
+        .accessibilityHint(changeCount == 0 ? "" : String(
+            localized: "Adjust to move to the next or previous change.",
+            comment: "VoiceOver hint on the diff minimap; adjusting it is VoiceOver's increment/decrement gesture"
+        ))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: onStep(1)
+            case .decrement: onStep(-1)
+            @unknown default: break
+            }
+        }
     }
 }
 

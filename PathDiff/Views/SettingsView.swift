@@ -47,6 +47,31 @@ private struct GeneralSettingsView: View {
     @Environment(SubscriptionStore.self) private var subscriptions
     @Environment(\.openWindow) private var openWindow
 
+
+    private var subscriptionTitle: String {
+        if case .paymentProblem = subscriptions.details {
+            return String(localized: "There’s a problem with your payment", comment: "Settings → General → Subscription: a renewal payment failed")
+        }
+        return subscriptions.access == .subscribed ? String(localized: "Your subscription is active") : String(localized: "Not subscribed")
+    }
+
+    private var subscriptionDetail: String {
+        let generic = String(localized: "Change or cancel it in your App Store account.")
+        switch subscriptions.details {
+        case .renews(let date?, false):
+            return String(localized: "Renews on \(date.formatted(date: .long, time: .omitted)).", comment: "Settings → General → Subscription. The argument is a date.")
+        case .ends(let date?, false):
+            return String(localized: "Ends on \(date.formatted(date: .long, time: .omitted)). It won’t renew.", comment: "Settings → General → Subscription: the user turned off automatic renewal. The argument is a date.")
+        case .renews(_, true), .ends(_, true):
+            return String(localized: "Shared with you through Family Sharing.", comment: "Settings → General → Subscription: the subscription belongs to a family member")
+        case .paymentProblem(let date?):
+            return String(localized: "Update your payment method in your App Store account by \(date.formatted(date: .long, time: .omitted)) to keep using PathDiff.", comment: "Settings → General → Subscription: a renewal payment failed, and PathDiff stays unlocked until the date (the billing grace period)")
+        case .paymentProblem(nil):
+            return String(localized: "Update your payment method in your App Store account to continue your subscription.", comment: "Settings → General → Subscription: a renewal payment failed and the grace period is over")
+        case .renews(nil, false), .ends(nil, false), nil:
+            return generic
+        }
+    }
     var body: some View {
         @Bindable var settings = settings
         Form {
@@ -105,8 +130,8 @@ private struct GeneralSettingsView: View {
                 LabeledContent {
                     Button("Manage Subscription…") { subscriptions.manageSubscription() }
                 } label: {
-                    Text(subscriptions.access == .subscribed ? String(localized: "Your subscription is active") : String(localized: "Not subscribed"))
-                    Text("Change or cancel it in your App Store account.")
+                    Text(subscriptionTitle)
+                    Text(subscriptionDetail)
                 }
             } header: {
                 Text("Subscription")
@@ -270,6 +295,14 @@ private struct ComparisonSettingsView: View {
                 Toggle(isOn: $settings.ignoreLineEndings) {
                     Text("Ignore line ending differences")
                     Text("Files that differ only in CRLF vs. LF count as equal.")
+                }
+                Toggle(isOn: $settings.ignoreCase) {
+                    Text("Ignore letter case")
+                    Text("Lines that differ only in uppercase vs. lowercase letters count as equal.")
+                }
+                Toggle(isOn: $settings.ignoreBlankLines) {
+                    Text("Ignore blank lines")
+                    Text("Blank lines added or removed don’t count as differences.")
                 }
             }
             Section {

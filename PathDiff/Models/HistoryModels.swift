@@ -95,6 +95,8 @@ nonisolated struct HistoryEntry: Codable, Sendable, Identifiable, Hashable {
     var backupBytes: Int64 = 0
     /// Why there is no backup, when there isn't.
     var backupNote: String?
+    /// For syncs: what was done, skipped and failed (Export Log…).
+    var log: String?
 
     static let maximumStoredItems = 2_000
 
@@ -109,7 +111,7 @@ nonisolated struct HistoryEntry: Codable, Sendable, Identifiable, Hashable {
 nonisolated extension HistoryEntry {
     private enum CodingKeys: String, CodingKey {
         case id, date, kind, title, leftRoot, rightRoot, leftBookmark, rightBookmark, direction
-        case items, itemCount, state, revertedAt, hasBackup, backupBytes, backupNote
+        case items, itemCount, state, revertedAt, hasBackup, backupBytes, backupNote, log
     }
 
     /// Fields with defaults may be missing, so indexes written by older versions stay readable
@@ -132,6 +134,7 @@ nonisolated extension HistoryEntry {
         hasBackup = try container.decodeIfPresent(Bool.self, forKey: .hasBackup) ?? false
         backupBytes = try container.decodeIfPresent(Int64.self, forKey: .backupBytes) ?? 0
         backupNote = try container.decodeIfPresent(String.self, forKey: .backupNote)
+        log = try container.decodeIfPresent(String.self, forKey: .log)
     }
 }
 
@@ -141,4 +144,6 @@ nonisolated struct HistoryDraft: Sendable {
     let title: String
     let direction: SyncDirection?
     let items: [HistoryItem]
+    /// For syncs, the log shown with the entry.
+    var log: String? = nil
 }

@@ -159,6 +159,9 @@ struct MoveBadge: View {
 
 /// Colors for the side-by-side diff.
 enum DiffPalette {
+    static let findMatch = Color.yellow.opacity(0.45)
+    static let currentFindMatch = Color.orange
+    static let selectedLineNumber = Color.accentColor.opacity(0.28)
     static let deleted = Palette.missing
     static let added = Palette.extra
     static let modified = Palette.modified

@@ -12,18 +12,32 @@ struct ToolbarView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            FolderPathControl(side: .left, url: viewModel.leftFolderURL) {
-                Task { await viewModel.chooseFolder(for: .left) }
-            } onDrop: { url in
-                viewModel.setFolder(url, for: .left)
-            }
+            if viewModel.isFileComparison {
+                FolderPathControl(side: .left, url: viewModel.leftFileURL) {
+                    Task { await viewModel.chooseFile(for: .left) }
+                } onDrop: { url in
+                    viewModel.openDropped([url], on: .left)
+                }
+                SwapFoldersButton(viewModel: viewModel)
+                FolderPathControl(side: .right, url: viewModel.rightFileURL) {
+                    Task { await viewModel.chooseFile(for: .right) }
+                } onDrop: { url in
+                    viewModel.openDropped([url], on: .right)
+                }
+            } else {
+                FolderPathControl(side: .left, url: viewModel.leftFolderURL) {
+                    Task { await viewModel.chooseFolder(for: .left) }
+                } onDrop: { url in
+                    viewModel.setFolder(url, for: .left)
+                }
 
-            SwapFoldersButton(viewModel: viewModel)
+                SwapFoldersButton(viewModel: viewModel)
 
-            FolderPathControl(side: .right, url: viewModel.rightFolderURL) {
-                Task { await viewModel.chooseFolder(for: .right) }
-            } onDrop: { url in
-                viewModel.setFolder(url, for: .right)
+                FolderPathControl(side: .right, url: viewModel.rightFolderURL) {
+                    Task { await viewModel.chooseFolder(for: .right) }
+                } onDrop: { url in
+                    viewModel.setFolder(url, for: .right)
+                }
             }
         }
         .padding(.horizontal, 12)

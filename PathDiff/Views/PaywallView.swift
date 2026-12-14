@@ -13,6 +13,9 @@ import SwiftUI
 /// week, for those StoreKit says are eligible, is a smaller line under the price.
 struct PaywallView: View {
     let store: SubscriptionStore
+    /// Shown as a sheet over a window that stays open (the subscription ended while it was):
+    /// it can be closed. In place of a window's contents it can't, since there's nothing behind.
+    var isDismissible = false
     @State private var price: String?
     @State private var freeWeek = false
 
@@ -23,8 +26,7 @@ struct PaywallView: View {
         // The button shows the price ("$3.00/year").
         .subscriptionStoreButtonLabel(.action.price)
         .storeButton(.visible, for: .restorePurchases)
-        // The offer stands in for the window's contents, so there's nothing to go back to.
-        .storeButton(.hidden, for: .cancellation)
+        .storeButton(isDismissible ? .visible : .hidden, for: .cancellation)
         .subscriptionStorePolicyDestination(url: SubscriptionStore.termsOfUseURL, for: .termsOfService)
         .subscriptionStorePolicyDestination(url: SubscriptionStore.privacyPolicyURL, for: .privacyPolicy)
         .onInAppPurchaseCompletion { _, result in
@@ -95,20 +97,75 @@ struct PaywallView: View {
 }
 
 /// The comparison window, or the subscription offer when PathDiff isn't subscribed.
+///
+/// Only what a window *starts with* is gated. A window that has shown its comparison keeps it
+/// when the subscription ends (an expiry, a refund, a failed renewal): replacing it would
+/// throw away unsaved edits and the record of a sync still running. That window refuses new
+/// writes instead (see `DiffViewModel.requireWriteAccess`).
 struct SubscriptionGate<Content: View>: View {
     let store: SubscriptionStore
     @ViewBuilder let content: () -> Content
+    @State private var hasShownContent = false
 
     var body: some View {
-        switch store.access {
-        case .subscribed:
-            content()
-        case .notSubscribed:
-            PaywallView(store: store)
-        case .checking:
-            // Usually a fraction of a second; avoids flashing the offer at subscribers.
-            ProgressView()
-                .frame(minWidth: 640, minHeight: 560)
+        Group {
+            switch Self.screen(access: store.access, hasShownContent: hasShownContent) {
+            case .content:
+                content()
+            case .offer:
+                PaywallView(store: store)
+            case .checking:
+                // Usually a fraction of a second; avoids flashing the offer at subscribers.
+                ProgressView()
+                    .frame(minWidth: 640, minHeight: 560)
+            }
         }
+        .onChange(of: store.access, initial: true) { _, access in
+            if access == .subscribed { hasShownContent = true }
+        }
+    }
+
+    enum Screen: Equatable {
+        case content
+        case offer
+        case checking
+    }
+
+    static func screen(access: SubscriptionStore.Access, hasShownContent: Bool) -> Screen {
+        if hasShownContent { return .content }
+        switch access {
+        case .subscribed: return .content
+        case .notSubscribed: return .offer
+        case .checking: return .checking
+        }
+    }
+}
+
+/// Shown at the top of a window that stays open after the subscription ended.
+struct SubscriptionEndedBanner: View {
+    let viewModel: DiffViewModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            IconTile(systemName: "lock", color: .orange, size: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Your PathDiff subscription has ended", comment: "Banner in a comparison window that stays open after the subscription ended")
+                    .font(.callout.weight(.semibold))
+                Text("You can keep looking at this comparison. To copy, sync, save or move items to the Trash, subscribe again.", comment: "Banner in a comparison window that stays open after the subscription ended")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button {
+                viewModel.isShowingSubscriptionOffer = true
+            } label: {
+                Text("Subscribe…", comment: "Button in the banner shown after the subscription ended: opens the subscription offer")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Color.orange.opacity(0.08))
     }
 }

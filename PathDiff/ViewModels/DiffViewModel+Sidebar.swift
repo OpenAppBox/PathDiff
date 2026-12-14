@@ -79,6 +79,12 @@ extension DiffViewModel {
         searchText = ""
         kindFilter = Set(ChangeKind.allCases)
         typeFilter = nil
+        attributeFilter = AttributeFilter()
+    }
+
+    /// The type, size or date filter narrows the list to files.
+    var isFileFilterActive: Bool {
+        typeFilter != nil || attributeFilter.isActive
     }
 
     // MARK: - Rebuilding
@@ -106,7 +112,7 @@ extension DiffViewModel {
     /// Rebuilds only the tree rows (enough after expanding or collapsing a folder).
     func rebuildTreeRows() {
         var filter: TreeFilterResults?
-        if !searchQuery.isEmpty || isKindFilterActive || typeFilter != nil {
+        if !searchQuery.isEmpty || isKindFilterActive || isFileFilterActive {
             filter = cachedTreeFilter ?? makeTreeFilter()
             cachedTreeFilter = filter
         }
@@ -123,9 +129,12 @@ extension DiffViewModel {
         }
     }
 
-    private func matchesFilter(_ node: DiffNode, query: String) -> Bool {
+    private func matchesFilter(_ node: DiffNode, query: String, dates: DateInterval?) -> Bool {
         if let typeFilter {
             guard !node.isDirectory, FileCategory(path: node.name) == typeFilter else { return false }
+        }
+        if attributeFilter.isActive {
+            guard attributeFilter.matches(node, interval: dates) else { return false }
         }
         if isKindFilterActive {
             guard let kind = changeKind(of: node), kindFilter.contains(kind) else { return false }
@@ -139,6 +148,7 @@ extension DiffViewModel {
 
     private func makeTreeFilter() -> TreeFilterResults {
         let query = searchQuery
+        let dates = attributeFilter.date.interval()
         var results = TreeFilterResults()
 
         func visit(_ level: [DiffNode]) -> Bool {
@@ -148,7 +158,7 @@ extension DiffViewModel {
                     results.ancestorsOfMatches.insert(node.id)
                     found = true
                 }
-                if matchesFilter(node, query: query) {
+                if matchesFilter(node, query: query, dates: dates) {
                     results.matches.insert(node.id)
                     found = true
                 }
@@ -187,9 +197,11 @@ extension DiffViewModel {
         let query = applyingFilters ? searchQuery : ""
         let kinds = applyingFilters ? kindFilter : Set(ChangeKind.allCases)
         let category = applyingFilters ? typeFilter : nil
+        let attributes = applyingFilters ? attributeFilter : AttributeFilter()
+        let dates = attributes.date.interval()
         let isSearching = !query.isEmpty
-        // Folders are opened up so files inside them can be found by name or type.
-        let opensFolders = isSearching || category != nil
+        // Folders are opened up so files inside them can be found by name, type, size or date.
+        let opensFolders = isSearching || category != nil || attributes.isActive
         let leftMoveAncestors = moves.ancestorsOfMoves(on: .left)
         let rightMoveAncestors = moves.ancestorsOfMoves(on: .right)
         var buckets: [ChangeKind: [ChangeRow]] = [:]
@@ -198,6 +210,9 @@ extension DiffViewModel {
             guard kinds.contains(kind) else { return }
             if let category {
                 guard !node.isDirectory, FileCategory(path: node.name) == category else { return }
+            }
+            if attributes.isActive {
+                guard attributes.matches(node, interval: dates) else { return }
             }
             if isSearching {
                 let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
@@ -251,8 +266,23 @@ extension DiffViewModel {
             }
         }
         visit(rootNodes, insideFolderMove: nil)
+        let sort = applyingFilters ? changeSort : .name
         return ChangeKind.allCases.compactMap { kind in
-            buckets[kind].map { ChangeSection(kind: kind, rows: $0) }
+            buckets[kind].map { ChangeSection(kind: kind, rows: Self.sorted($0, by: sort)) }
+        }
+    }
+
+    /// Rows in folder order, largest first, or newest first. Ties keep folder order.
+    static func sorted(_ rows: [ChangeRow], by sort: ChangeSort) -> [ChangeRow] {
+        switch sort {
+        case .name:
+            return rows
+        case .size:
+            let sizes = rows.map { AttributeFilter.size(of: $0.node) }
+            return rows.indices.sorted { sizes[$0] != sizes[$1] ? sizes[$0] > sizes[$1] : $0 < $1 }.map { rows[$0] }
+        case .date:
+            let dates = rows.map { AttributeFilter.date(of: $0.node) ?? .distantPast }
+            return rows.indices.sorted { dates[$0] != dates[$1] ? dates[$0] > dates[$1] : $0 < $1 }.map { rows[$0] }
         }
     }
 

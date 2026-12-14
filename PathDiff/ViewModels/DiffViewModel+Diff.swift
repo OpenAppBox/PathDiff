@@ -17,6 +17,24 @@ extension DiffViewModel {
         return diff.hunks[index]
     }
 
+    /// The encoding chosen for the open file in View → Text Encoding; `nil` is Automatic.
+    var chosenTextEncoding: String.Encoding? {
+        activeDiffNode.flatMap { encodingOverrides[$0.relativePath] }
+    }
+
+    /// A text file is open, and not being edited (reading it again would drop the edits).
+    var canChooseTextEncoding: Bool {
+        textDiff != nil && editSession == nil && !isPerformingFileOperation
+    }
+
+    /// Reads the open file again in `encoding` (`nil` detects it), and remembers the choice
+    /// for this file until the window closes.
+    func chooseTextEncoding(_ encoding: String.Encoding?) {
+        guard canChooseTextEncoding, let node = activeDiffNode else { return }
+        encodingOverrides[node.relativePath] = encoding
+        reloadActiveDiff()
+    }
+
     /// Block-level sync needs a text file on both sides.
     var canApplyHunks: Bool {
         guard let diff = textDiff, let node = activeDiffNode else { return false }
@@ -61,8 +79,9 @@ extension DiffViewModel {
         }
         let options = settings.diffOptions
         let highlightSyntax = settings.highlightsSyntax
+        let encoding = encodingOverrides[target.node.relativePath]
         diffTask = Task { [weak self] in
-            let content = await DiffEngine.computeDiff(for: target.node, options: options, highlightSyntax: highlightSyntax)
+            let content = await DiffEngine.computeDiff(for: target.node, options: options, highlightSyntax: highlightSyntax, encoding: encoding)
             guard let self, !Task.isCancelled, self.selectedNode?.id == node.id else { return }
             self.applyDiffContent(content, preservePosition: preservePosition)
         }
@@ -77,11 +96,16 @@ extension DiffViewModel {
         displayItems = []
         currentHunkIndex = nil
         expandedFolds = []
+        lineSelection = nil
+        find.matches = []
+        find.current = nil
     }
 
     private func applyDiffContent(_ content: FileDiffContent, preservePosition: Bool) {
         if preservePosition, content == activeDiff { return }
         activeDiff = content
+        if !preservePosition { lineSelection = nil }
+        defer { if find.isVisible { refreshFind(keepingPosition: preservePosition) } }
         guard case .text(let diff) = content else {
             activeDiffLines = []
             displayItems = []
@@ -124,7 +148,12 @@ extension DiffViewModel {
             return
         }
         let sideBySide = sideBySideItems(diff)
-        displayItems = settings.diffLayout == .unified ? Self.unifiedItems(from: sideBySide, diff: diff) : sideBySide
+        let unified = settings.diffLayout == .unified
+        displayItems = unified ? Self.unifiedItems(from: sideBySide, diff: diff) : sideBySide
+        // The order of matches follows the layout.
+        if find.isVisible, !find.matches.isEmpty, find.isUnified != unified {
+            refreshFind(keepingPosition: true)
+        }
     }
 
     /// Converts side-by-side rows to the unified layout: each change lists all removed lines,
@@ -215,6 +244,10 @@ extension DiffViewModel {
         guard let diff = textDiff, diff.hunks.indices.contains(index) else { return }
         currentHunkIndex = index
         diffScrollRequest = DiffScrollRequest(rowID: displayID(forHunk: index))
+        AccessibilityAnnouncer.announce(String(
+            localized: "Change \(index + 1) of \(diff.hunks.count)",
+            comment: "VoiceOver announcement after moving to another change, for example “Change 3 of 12”"
+        ))
     }
 
     // MARK: - Block sync
@@ -228,16 +261,17 @@ extension DiffViewModel {
     }
 
     /// Copies one change block to the other side and writes that file.
-    func applyHunk(at index: Int, direction: SyncDirection) {
+    func applyHunk(at index: Int, direction: SyncDirection, convertingToUTF8: Bool = false) {
         guard canApplyHunks, let diff = textDiff, diff.hunks.indices.contains(index),
               let node = activeDiffNode, let leftDocument = diff.left, let rightDocument = diff.right,
               let leftURL = node.leftURL, let rightURL = node.rightURL
         else { return }
+        guard requireWriteAccess() else { return }
 
         let hunk = diff.hunks[index]
         let destinationURL: URL
         let original: TextDocument
-        let updated: TextDocument
+        var updated: TextDocument
         switch direction {
         case .leftToRight:
             destinationURL = rightURL
@@ -247,6 +281,15 @@ extension DiffViewModel {
             destinationURL = leftURL
             original = leftDocument
             updated = leftDocument.replacingLines(hunk.leftRange, withLinesFrom: rightDocument, sourceRange: hunk.rightRange)
+        }
+        if !updated.canBeEncoded {
+            guard convertingToUTF8 else {
+                confirmConversionToUTF8(name: destinationURL.lastPathComponent, encoding: updated.encoding) { [weak self] in
+                    self?.applyHunk(at: index, direction: direction, convertingToUTF8: true)
+                }
+                return
+            }
+            updated = updated.convertedToUTF8()
         }
 
         currentHunkIndex = index

@@ -139,6 +139,8 @@ final class AppSettings {
         static let ignorePatterns = "ignorePatterns"
         static let ignoreWhitespace = "ignoreWhitespace"
         static let ignoreLineEndings = "ignoreLineEndings"
+        static let ignoreCase = "ignoreCase"
+        static let ignoreBlankLines = "ignoreBlankLines"
         static let showOnlyDifferences = "showOnlyDifferences"
         static let fontSize = "fontSize"
         static let wrapLines = "wrapLines"
@@ -146,10 +148,12 @@ final class AppSettings {
         static let contextLines = "contextLines"
         static let watchForChanges = "watchForChanges"
         static let recentComparisons = "recentComparisons"
+        static let savedComparisons = "savedComparisons"
         static let respectsGitIgnore = "respectsGitIgnore"
         static let usesGitIndex = "usesGitIndex"
         static let detectsMoves = "detectsMoves"
         static let sidebarMode = "sidebarMode"
+        static let changeSort = "changeSort"
         static let diffLayout = "diffLayout"
         static let highlightsSyntax = "highlightsSyntax"
         static let showsMinimap = "showsMinimap"
@@ -171,6 +175,12 @@ final class AppSettings {
     }
     var ignoreLineEndings: Bool {
         didSet { defaults.set(ignoreLineEndings, forKey: Keys.ignoreLineEndings) }
+    }
+    var ignoreCase: Bool {
+        didSet { defaults.set(ignoreCase, forKey: Keys.ignoreCase) }
+    }
+    var ignoreBlankLines: Bool {
+        didSet { defaults.set(ignoreBlankLines, forKey: Keys.ignoreBlankLines) }
     }
     /// Takes effect at the next launch: macOS picks an app's localization when it starts.
     var language: AppLanguage {
@@ -218,6 +228,9 @@ final class AppSettings {
     var detectsMoves: Bool {
         didSet { defaults.set(detectsMoves, forKey: Keys.detectsMoves) }
     }
+    var changeSort: ChangeSort {
+        didSet { defaults.set(changeSort.rawValue, forKey: Keys.changeSort) }
+    }
     var sidebarMode: SidebarMode {
         didSet { defaults.set(sidebarMode.rawValue, forKey: Keys.sidebarMode) }
     }
@@ -235,6 +248,10 @@ final class AppSettings {
     }
     var showsMinimap: Bool {
         didSet { defaults.set(showsMinimap, forKey: Keys.showsMinimap) }
+    }
+    /// Comparisons kept by name, with their own settings. Never dropped like recent ones.
+    private(set) var savedComparisons: [RecentComparison] {
+        didSet { defaults.set(try? JSONEncoder().encode(savedComparisons), forKey: Keys.savedComparisons) }
     }
     private(set) var recentComparisons: [RecentComparison] {
         didSet { defaults.set(try? JSONEncoder().encode(recentComparisons), forKey: Keys.recentComparisons) }
@@ -258,6 +275,8 @@ final class AppSettings {
         ignorePatterns = Self.migratedIgnorePatterns(defaults)
         ignoreWhitespace = defaults.bool(forKey: Keys.ignoreWhitespace)
         ignoreLineEndings = defaults.bool(forKey: Keys.ignoreLineEndings)
+        ignoreCase = defaults.bool(forKey: Keys.ignoreCase)
+        ignoreBlankLines = defaults.bool(forKey: Keys.ignoreBlankLines)
         language = defaults.string(forKey: Keys.language).flatMap(AppLanguage.init(rawValue:)) ?? .system
         launchLanguage = defaults.string(forKey: Keys.language).flatMap(AppLanguage.init(rawValue:)) ?? .system
         comparisonMethod = defaults.string(forKey: Keys.comparisonMethod).flatMap(ComparisonMethod.init(rawValue:)) ?? .contents
@@ -271,16 +290,25 @@ final class AppSettings {
         usesGitIndex = defaults.bool(forKey: Keys.usesGitIndex)
         detectsMoves = defaults.bool(forKey: Keys.detectsMoves)
         sidebarMode = defaults.string(forKey: Keys.sidebarMode).flatMap(SidebarMode.init(rawValue:)) ?? .changes
+        changeSort = defaults.string(forKey: Keys.changeSort).flatMap(ChangeSort.init(rawValue:)) ?? .name
         diffLayout = defaults.string(forKey: Keys.diffLayout).flatMap(DiffLayout.init(rawValue:)) ?? .sideBySide
         highlightsSyntax = defaults.bool(forKey: Keys.highlightsSyntax)
         showsMinimap = defaults.bool(forKey: Keys.showsMinimap)
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init(rawValue:)) ?? .system
         recentComparisons = defaults.data(forKey: Keys.recentComparisons)
             .flatMap { try? JSONDecoder().decode([RecentComparison].self, from: $0) } ?? []
+        savedComparisons = defaults.data(forKey: Keys.savedComparisons)
+            .flatMap { try? JSONDecoder().decode([RecentComparison].self, from: $0) } ?? []
     }
 
     var diffOptions: DiffOptions {
-        DiffOptions(ignoreWhitespace: ignoreWhitespace, ignoreLineEndings: ignoreLineEndings, comparisonMethod: comparisonMethod)
+        DiffOptions(
+            ignoreWhitespace: ignoreWhitespace,
+            ignoreLineEndings: ignoreLineEndings,
+            comparisonMethod: comparisonMethod,
+            ignoreCase: ignoreCase,
+            ignoreBlankLines: ignoreBlankLines
+        )
     }
 
     var scanConfiguration: ScanConfiguration {
@@ -350,7 +378,7 @@ final class AppSettings {
 
     // MARK: Recent comparisons
 
-    func recordRecentComparison(left: URL, right: URL) {
+    func recordRecentComparison(left: URL, right: URL, isFiles: Bool = false) {
         guard let leftBookmark = BookmarkStore.bookmark(for: left),
               let rightBookmark = BookmarkStore.bookmark(for: right)
         else { return }
@@ -362,9 +390,67 @@ final class AppSettings {
             rightPath: rightPath,
             leftBookmark: leftBookmark,
             rightBookmark: rightBookmark,
-            lastOpened: .now
+            lastOpened: .now,
+            isFiles: isFiles ? true : nil
         ), at: 0)
         recentComparisons = Array(recents.prefix(Self.maximumRecentComparisons))
+    }
+
+    /// Follows folders that were renamed or moved since they were compared: updates their
+    /// paths and replaces stale bookmarks, so the menu shows current names and the entries
+    /// keep opening. Folders on volumes that aren't mounted are left as they are.
+    func refreshRecentComparisons() {
+        var seen = Set<[String]>()
+        var refreshed: [RecentComparison] = []
+        for recent in recentComparisons {
+            var updated = recent
+            if let left = BookmarkStore.resolveRefreshing(recent.leftBookmark),
+               let right = BookmarkStore.resolveRefreshing(recent.rightBookmark) {
+                updated.leftPath = left.url.path(percentEncoded: false)
+                updated.rightPath = right.url.path(percentEncoded: false)
+                if let fresh = left.fresh { updated.leftBookmark = fresh }
+                if let fresh = right.fresh { updated.rightBookmark = fresh }
+            }
+            // Two entries can now name the same pair: keep the more recent one.
+            if seen.insert([updated.leftPath, updated.rightPath]).inserted {
+                refreshed.append(updated)
+            }
+        }
+        if refreshed != recentComparisons { recentComparisons = refreshed }
+    }
+
+    /// Adds a saved comparison, or updates the one with the same id.
+    func saveComparison(_ saved: RecentComparison) {
+        if let index = savedComparisons.firstIndex(where: { $0.id == saved.id }) {
+            savedComparisons[index] = saved
+        } else {
+            savedComparisons.append(saved)
+        }
+        savedComparisons.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    func removeSavedComparison(_ saved: RecentComparison) {
+        savedComparisons.removeAll { $0.id == saved.id }
+    }
+
+    func savedComparison(withID id: UUID) -> RecentComparison? {
+        savedComparisons.first { $0.id == id }
+    }
+
+    /// Marks a saved comparison opened, and follows its folders if they moved.
+    func touchSavedComparison(_ id: UUID, left: URL, right: URL) {
+        guard let index = savedComparisons.firstIndex(where: { $0.id == id }) else { return }
+        savedComparisons[index].lastOpened = .now
+        let leftPath = left.path(percentEncoded: false)
+        let rightPath = right.path(percentEncoded: false)
+        if savedComparisons[index].leftPath != leftPath, let bookmark = BookmarkStore.bookmark(for: left) {
+            savedComparisons[index].leftPath = leftPath
+            savedComparisons[index].leftBookmark = bookmark
+        }
+        if savedComparisons[index].rightPath != rightPath, let bookmark = BookmarkStore.bookmark(for: right) {
+            savedComparisons[index].rightPath = rightPath
+            savedComparisons[index].rightBookmark = bookmark
+        }
     }
 
     func removeRecentComparison(_ recent: RecentComparison) {

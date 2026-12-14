@@ -49,12 +49,20 @@ enum DiffTextRenderer {
     /// one row would stall the window. The comparison itself always uses the whole line.
     static let maximumDisplayedCharacters = 10_000
 
-    static func attributed(_ content: String, highlights: [Range<Int>], highlightColor: Color, syntax: [SyntaxSpan] = []) -> AttributedString {
+    /// Find matches are drawn over word highlights; `currentFind` stands out from the rest.
+    static func attributed(
+        _ content: String,
+        highlights: [Range<Int>],
+        highlightColor: Color,
+        syntax: [SyntaxSpan] = [],
+        find: [Range<Int>] = [],
+        currentFind: Range<Int>? = nil
+    ) -> AttributedString {
         guard !content.isEmpty else { return AttributedString(" ") }
         let content = content.utf8.count > maximumDisplayedCharacters
             ? String(content.prefix(maximumDisplayedCharacters)) + " …"
             : content
-        guard !highlights.isEmpty || !syntax.isEmpty else { return AttributedString(displayString(content)) }
+        guard !highlights.isEmpty || !syntax.isEmpty || !find.isEmpty else { return AttributedString(displayString(content)) }
 
         let characters = Array(content)
         // Every position where the styling may change.
@@ -66,6 +74,10 @@ enum DiffTextRenderer {
         for span in syntax {
             boundaries.insert(min(span.range.lowerBound, characters.count))
             boundaries.insert(min(span.range.upperBound, characters.count))
+        }
+        for range in find {
+            boundaries.insert(min(range.lowerBound, characters.count))
+            boundaries.insert(min(range.upperBound, characters.count))
         }
         let points = boundaries.sorted()
 
@@ -81,6 +93,12 @@ enum DiffTextRenderer {
             while syntaxIndex < syntax.count, syntax[syntaxIndex].range.upperBound <= start { syntaxIndex += 1 }
             if syntaxIndex < syntax.count, syntax[syntaxIndex].range.contains(start) {
                 segment.swiftUI.foregroundColor = SyntaxPalette.color(for: syntax[syntaxIndex].kind)
+            }
+            if let currentFind, currentFind.contains(start) {
+                segment.swiftUI.backgroundColor = DiffPalette.currentFindMatch
+                segment.swiftUI.foregroundColor = .black
+            } else if find.contains(where: { $0.contains(start) }) {
+                segment.swiftUI.backgroundColor = DiffPalette.findMatch
             }
             result += segment
         }

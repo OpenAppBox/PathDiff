@@ -30,6 +30,24 @@ struct PathDiffCommands: Commands {
             .keyboardShortcut("o", modifiers: [.command, .shift])
             .disabled(viewModel?.canChangeFolders != true)
 
+            Button("Compare Files…") {
+                if let viewModel { Task { await viewModel.chooseFiles() } }
+            }
+            .keyboardShortcut("o", modifiers: [.command, .option])
+            .disabled(viewModel?.canChangeFolders != true)
+
+            Menu("Open Saved Comparison") {
+                ForEach(settings.savedComparisons) { saved in
+                    Button(saved.title) { viewModel?.openSaved(saved) }
+                }
+            }
+            .disabled(viewModel?.canChangeFolders != true || settings.savedComparisons.isEmpty)
+
+            Button(viewModel?.activeSavedID == nil ? String(localized: "Save Comparison…") : String(localized: "Edit Saved Comparison…")) {
+                viewModel?.beginSavingComparison()
+            }
+            .disabled(viewModel?.hasBothFolders != true)
+
             Menu("Open Recent Comparison") {
                 ForEach(settings.recentComparisons) { recent in
                     Button(recent.title) { viewModel?.openRecent(recent) }
@@ -57,6 +75,9 @@ struct PathDiffCommands: Commands {
             }
             .keyboardShortcut("p", modifiers: [.command, .option, .shift])
             .disabled(viewModel?.hasScanned != true)
+            Button("Export Changed Files…") { viewModel?.beginExport() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(viewModel?.canExportChanges != true)
             Button("Copy Report as Markdown") { viewModel?.copyReportToPasteboard() }
                 .keyboardShortcut("c", modifiers: [.command, .option, .shift])
                 .disabled(viewModel?.hasScanned != true)
@@ -79,6 +100,19 @@ struct PathDiffCommands: Commands {
             Link("Visit OpenAppBox.com", destination: OpenAppBox.website)
         }
 
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Menu("Find") {
+                Button("Find…") { find(.showFindInterface) { $0.showFind() } }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("Find Next") { find(.nextMatch) { $0.findNext() } }
+                    .keyboardShortcut("g", modifiers: .command)
+                Button("Find Previous") { find(.previousMatch) { $0.findPrevious() } }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+            }
+            .disabled(viewModel.map { !$0.canFindInDiff && $0.editSession == nil } ?? true)
+        }
+
         CommandGroup(before: .sidebar) {
             Button("Show Changes List") { viewModel?.sidebarMode = .changes }
                 .keyboardShortcut("1", modifiers: .command)
@@ -93,6 +127,21 @@ struct PathDiffCommands: Commands {
                 .keyboardShortcut("2", modifiers: [.command, .control])
             Toggle("Show Minimap", isOn: Binding(get: { settings.showsMinimap }, set: { settings.showsMinimap = $0 }))
             Toggle("Syntax Highlighting", isOn: Binding(get: { settings.highlightsSyntax }, set: { settings.highlightsSyntax = $0 }))
+            Menu("Text Encoding") {
+                Picker("Text Encoding", selection: Binding(
+                    get: { viewModel?.chosenTextEncoding },
+                    set: { viewModel?.chooseTextEncoding($0) }
+                )) {
+                    Text("Automatic").tag(String.Encoding?.none)
+                    Divider()
+                    ForEach(TextDocument.menuEncodings, id: \.rawValue) { encoding in
+                        Text(verbatim: encoding.shortName).tag(Optional(encoding))
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+            .disabled(viewModel?.canChooseTextEncoding != true)
             Divider()
         }
 
@@ -152,7 +201,7 @@ struct PathDiffCommands: Commands {
         CommandMenu("Merge") {
             Button("Sync…") { viewModel?.beginBatchSync() }
                 .keyboardShortcut("y", modifiers: [.command, .shift])
-                .disabled(viewModel?.hasScanned != true)
+                .disabled(viewModel.map { !$0.hasScanned || $0.isFileComparison } ?? true)
             Button("Show Sync History") { openWindow(id: HistoryView.windowID) }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
             Button(viewModel?.editSession == nil ? String(localized: "Edit File") : String(localized: "Stop Editing")) { viewModel?.toggleEditing() }
@@ -174,6 +223,18 @@ struct PathDiffCommands: Commands {
             Button("Copy Selection Right → Left") { viewModel?.copySelection(direction: .rightToLeft) }
                 .keyboardShortcut(.leftArrow, modifiers: [.command, .option, .shift])
                 .disabled(viewModel.map { !$0.canCopy($0.selectedNodes, direction: .rightToLeft) } ?? true)
+        }
+    }
+
+    /// Find in the diff, or, while editing, the editor's own Find bar.
+    private func find(_ action: NSTextFinder.Action, inDiff: (DiffViewModel) -> Void) {
+        guard let viewModel else { return }
+        if viewModel.editSession != nil {
+            let sender = NSMenuItem()
+            sender.tag = action.rawValue
+            NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: nil, from: sender)
+        } else {
+            inDiff(viewModel)
         }
     }
 

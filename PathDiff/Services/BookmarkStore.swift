@@ -14,10 +14,16 @@ nonisolated struct RecentComparison: Codable, Identifiable, Hashable, Sendable {
     var leftBookmark: Data
     var rightBookmark: Data
     var lastOpened: Date
+    /// Two files rather than two folders (`nil` in entries saved before 1.1).
+    var isFiles: Bool?
+    /// Saved comparisons: the name given, and the settings used instead of the app's.
+    var name: String?
+    var overrides: ComparisonOverrides?
 
     var leftName: String { (leftPath as NSString).lastPathComponent }
     var rightName: String { (rightPath as NSString).lastPathComponent }
-    var title: String { "\(leftName) ↔ \(rightName)" }
+    var pairTitle: String { "\(leftName) ↔ \(rightName)" }
+    var title: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? pairTitle }
 }
 
 nonisolated enum BookmarkStore {
@@ -35,6 +41,20 @@ nonisolated enum BookmarkStore {
         var options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI]
         if !allowsMounting { options.insert(.withoutMounting) }
         return try? URL(resolvingBookmarkData: data, options: options, relativeTo: nil, bookmarkDataIsStale: &isStale)
+    }
+
+    /// Resolves, and when the bookmark is stale (the folder was renamed or moved, or its
+    /// volume remounted) also returns a fresh bookmark to store in its place.
+    static func resolveRefreshing(_ data: Data, allowsMounting: Bool = false) -> (url: URL, fresh: Data?)? {
+        var isStale = false
+        var options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI]
+        if !allowsMounting { options.insert(.withoutMounting) }
+        guard let url = try? URL(resolvingBookmarkData: data, options: options, relativeTo: nil, bookmarkDataIsStale: &isStale) else { return nil }
+        guard isStale else { return (url, nil) }
+        // A new security-scoped bookmark can only be made while the old one grants access.
+        let access = SecurityScopedAccess(url: url)
+        let fresh = withExtendedLifetime(access) { bookmark(for: url) }
+        return (url, fresh)
     }
 }
 
@@ -58,4 +78,6 @@ nonisolated final class SecurityScopedAccess: Sendable {
 nonisolated struct ComparisonRequest: Codable, Hashable, Sendable {
     let leftBookmark: Data
     let rightBookmark: Data
+    /// `nil` (requests encoded before 1.1, kept by window restoration) means folders.
+    var kind: ComparisonKind? = nil
 }

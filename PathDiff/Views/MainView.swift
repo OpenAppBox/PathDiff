@@ -21,16 +21,31 @@ struct MainView: View {
     }
     @Environment(AppSettings.self) private var settings
     @Environment(\.undoManager) private var undoManager
+    @State private var columnVisibility = NavigationSplitViewVisibility.automatic
+    @Environment(\.openWindow) private var openWindow
+    private let subscriptions = SubscriptionStore.shared
 
     var body: some View {
         @Bindable var viewModel = viewModel
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: Binding(
+            // Two files have nothing to list: the diff fills the window.
+            get: { viewModel.isFileComparison ? .detailOnly : columnVisibility },
+            set: { if !viewModel.isFileComparison { columnVisibility = $0 } }
+        )) {
             SidebarTreeView(viewModel: viewModel)
                 .navigationSplitViewColumnWidth(min: 240, ideal: 320, max: 600)
         } detail: {
             VStack(spacing: 0) {
+                if subscriptions.access == .notSubscribed {
+                    SubscriptionEndedBanner(viewModel: viewModel)
+                    Divider()
+                }
                 if viewModel.hasBothFolders {
                     ToolbarView(viewModel: viewModel)
+                    Divider()
+                }
+                if viewModel.batchSync?.isReviewingConflict == true {
+                    ConflictReviewBar(viewModel: viewModel)
                     Divider()
                 }
                 if let suggestion = viewModel.innerFolderSuggestion {
@@ -46,6 +61,7 @@ struct MainView: View {
         .navigationTitle(windowTitle)
         .navigationSubtitle(windowSubtitle)
         .focusedSceneValue(\.diffViewModel, viewModel)
+        .background(WindowReader { viewModel.window = $0 })
         // Closing the window would silently drop unsaved edits; save or discard them first
         // (Done in the editor). Quitting asks instead.
         .windowDismissBehavior(viewModel.editSession?.isDirty == true ? .disabled : .automatic)
@@ -76,12 +92,23 @@ struct MainView: View {
         } message: { confirmation in
             Text(confirmation.message)
         }
+        .modifier(SubscriptionOfferPresenter(viewModel: viewModel, store: subscriptions))
         .sheet(isPresented: Binding(
-            get: { viewModel.batchSync != nil },
-            set: { if !$0 { viewModel.cancelBatchSync() } }
+            get: { viewModel.batchSync != nil && viewModel.batchSync?.isReviewingConflict != true },
+            set: { if !$0, viewModel.batchSync?.isReviewingConflict != true { viewModel.cancelBatchSync() } }
         )) {
             BatchSyncSheet(viewModel: viewModel)
                 .interactiveDismissDisabled(viewModel.batchSync?.isRunning == true)
+        }
+        .sheet(item: $viewModel.savedComparisonDraft) { draft in
+            SavedComparisonSheet(viewModel: viewModel, draft: draft)
+        }
+        .sheet(isPresented: Binding(
+            get: { viewModel.exportSession != nil },
+            set: { if !$0 { viewModel.cancelExport() } }
+        )) {
+            ExportChangesSheet(viewModel: viewModel)
+                .interactiveDismissDisabled(viewModel.exportSession?.isExporting == true)
         }
         .confirmationDialog(
             "Save changes to “\(viewModel.editGuard?.name ?? "")”?",
@@ -101,9 +128,13 @@ struct MainView: View {
             viewModel.undoManager = undoManager
             if let request {
                 viewModel.open(request)
+            } else if let waiting = ExternalOpenRouter.shared.register(openWindow) {
+                // Opened from Finder or the Dock while launching: that, not the last session.
+                viewModel.open(waiting)
             } else {
                 viewModel.restoreLastSessionIfNeeded()
             }
+            _ = ExternalOpenRouter.shared.register(openWindow)
         }
         .onChange(of: undoManager) { _, newValue in
             viewModel.undoManager = newValue
@@ -126,13 +157,19 @@ struct MainView: View {
     }
 
     private var windowTitle: String {
-        switch (viewModel.leftFolderURL, viewModel.rightFolderURL) {
+        if viewModel.isFileComparison, let left = viewModel.leftFileURL, let right = viewModel.rightFileURL {
+            return "\(left.lastPathComponent) ↔ \(right.lastPathComponent)"
+        }
+        return switch (viewModel.leftFolderURL, viewModel.rightFolderURL) {
         case let (left?, right?): "\(left.lastPathComponent) ↔ \(right.lastPathComponent)"
         default: "PathDiff"
         }
     }
 
     private var windowSubtitle: String {
+        if viewModel.isFileComparison, let left = viewModel.leftFileURL, let right = viewModel.rightFileURL {
+            return "\(DisplayFormat.abbreviatedPath(left.deletingLastPathComponent())) ↔ \(DisplayFormat.abbreviatedPath(right.deletingLastPathComponent()))"
+        }
         guard viewModel.hasScanned else { return "" }
         let summary = viewModel.summary
         guard summary.differences > 0 else { return String(localized: "No differences") }
@@ -145,6 +182,23 @@ struct MainView: View {
 }
 
 /// Offered when both folders only wrap one folder each, as extracted downloads often do.
+/// The subscription offer as a sheet, for writes refused after the subscription ended.
+private struct SubscriptionOfferPresenter: ViewModifier {
+    @Bindable var viewModel: DiffViewModel
+    let store: SubscriptionStore
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $viewModel.isShowingSubscriptionOffer) {
+                PaywallView(store: store, isDismissible: true)
+            }
+            // A purchase or restore in the offer unlocks the window again.
+            .onChange(of: store.access) { _, access in
+                if access == .subscribed { viewModel.isShowingSubscriptionOffer = false }
+            }
+    }
+}
+
 private struct InnerFolderBanner: View {
     let viewModel: DiffViewModel
     let left: String
@@ -200,7 +254,7 @@ private struct MainToolbar: ToolbarContent {
             } label: {
                 Label("Sync", systemImage: "arrow.triangle.2.circlepath")
             }
-            .disabled(!viewModel.hasScanned || viewModel.isPerformingFileOperation)
+            .disabled(!viewModel.hasScanned || viewModel.isPerformingFileOperation || viewModel.isFileComparison)
             .help("Sync the selection or everything, with a dry run first (⇧⌘Y)")
 
             Button {
@@ -513,14 +567,14 @@ private struct FolderPairHeader: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            folder(viewModel.leftFolderURL, role: String(localized: "Reference", comment: "Role of the left folder"))
+            folder(viewModel.leftFileURL ?? viewModel.leftFolderURL, role: String(localized: "Reference", comment: "Role of the left folder"))
             Image(systemName: "arrow.left.arrow.right")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .frame(width: 30, height: 30)
                 .background(Circle().fill(Palette.cardFill))
                 .overlay(Circle().strokeBorder(Palette.cardStroke))
-            folder(viewModel.rightFolderURL, role: String(localized: "Compared", comment: "Role of the right folder"))
+            folder(viewModel.rightFileURL ?? viewModel.rightFolderURL, role: String(localized: "Compared", comment: "Role of the right folder"))
         }
         .comparisonLayout()
     }
@@ -588,7 +642,7 @@ private struct WelcomeView: View {
                 HStack(spacing: 14) {
                     FolderDropZone(side: .left, url: viewModel.leftFolderURL) {
                         Task { await viewModel.chooseFolder(for: .left) }
-                    } onDrop: { viewModel.setFolder($0, for: .left) }
+                    } onDrop: { viewModel.openDropped($0, on: .left) }
                     Image(systemName: "arrow.left.arrow.right")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -597,10 +651,43 @@ private struct WelcomeView: View {
                         .overlay(Circle().strokeBorder(Palette.cardStroke))
                     FolderDropZone(side: .right, url: viewModel.rightFolderURL) {
                         Task { await viewModel.chooseFolder(for: .right) }
-                    } onDrop: { viewModel.setFolder($0, for: .right) }
+                    } onDrop: { viewModel.openDropped($0, on: .right) }
                 }
                 .comparisonLayout()
                 .frame(maxWidth: 640)
+
+                Button("Compare Two Files Instead…") { Task { await viewModel.chooseFiles() } }
+                    .buttonStyle(.link)
+                    .help("You can also drop two folders, or two files, on either side.")
+
+                if !settings.savedComparisons.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Saved Comparisons")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 4)
+                        VStack(spacing: 0) {
+                            let saved = settings.savedComparisons
+                            ForEach(saved) { item in
+                                RecentComparisonRow(recent: item, isSaved: true) {
+                                    viewModel.openSaved(item)
+                                }
+                                .contextMenu {
+                                    Button("Open") { viewModel.openSaved(item) }
+                                    Button("Edit…") { viewModel.editSaved(item) }
+                                    Divider()
+                                    Button("Remove", role: .destructive) { settings.removeSavedComparison(item) }
+                                }
+                                if item.id != saved.last?.id {
+                                    Divider().padding(.leading, 48)
+                                }
+                            }
+                        }
+                        .padding(4)
+                        .cardBackground()
+                    }
+                    .frame(maxWidth: 640)
+                }
 
                 if !settings.recentComparisons.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -613,6 +700,12 @@ private struct WelcomeView: View {
                             ForEach(recents) { recent in
                                 RecentComparisonRow(recent: recent) {
                                     viewModel.openRecent(recent)
+                                }
+                                .contextMenu {
+                                    Button("Open") { viewModel.openRecent(recent) }
+                                    Button("Save Comparison…") { viewModel.beginSaving(recent) }
+                                    Divider()
+                                    Button("Remove from Recents") { settings.removeRecentComparison(recent) }
                                 }
                                 if recent.id != recents.last?.id {
                                     Divider().padding(.leading, 48)
@@ -637,7 +730,8 @@ private struct FolderDropZone: View {
     let side: Side
     let url: URL?
     let onChoose: () -> Void
-    let onDrop: (URL) -> Void
+    /// Everything dropped: one or two folders, or files.
+    let onDrop: ([URL]) -> Bool
 
     @State private var isTargeted = false
     @State private var isHovered = false
@@ -693,7 +787,9 @@ private struct FolderDropZone: View {
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.15), value: isTargeted)
         .animation(.easeOut(duration: 0.12), value: isHovered)
-        .folderDropDestination(isTargeted: $isTargeted, onDrop: onDrop)
+        .dropDestination(for: URL.self) { urls, _ in
+            onDrop(urls.filter(\.isFileURL))
+        } isTargeted: { isTargeted = $0 }
         .accessibilityLabel(accessibilityText)
     }
 
@@ -709,13 +805,18 @@ private struct FolderDropZone: View {
 
 private struct RecentComparisonRow: View {
     let recent: RecentComparison
+    var isSaved = false
     let action: () -> Void
     @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                IconTile(systemName: "clock.arrow.circlepath", color: Palette.neutral, size: 28)
+                IconTile(
+                    systemName: isSaved ? "bookmark.fill" : (recent.isFiles == true ? "doc.on.doc" : "clock.arrow.circlepath"),
+                    color: isSaved ? .accentColor : Palette.neutral,
+                    size: 28
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(recent.title).fontWeight(.medium).lineLimit(1)
                     Text(verbatim: "\(DisplayFormat.abbreviatedPath(recent.leftPath))  ↔  \(DisplayFormat.abbreviatedPath(recent.rightPath))")
@@ -739,5 +840,47 @@ private struct RecentComparisonRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+/// Reports the window a view is in.
+private struct WindowReader: NSViewRepresentable {
+    let onWindow: @MainActor (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.onWindow = onWindow
+        return view
+    }
+
+    func updateNSView(_ view: ReaderView, context: Context) {}
+
+    final class ReaderView: NSView {
+        var onWindow: (@MainActor (NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindow?(window)
+        }
+    }
+}
+
+/// Shown while the Sync sheet is hidden to look at a conflict's diff.
+private struct ConflictReviewBar: View {
+    let viewModel: DiffViewModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.2").foregroundStyle(.orange)
+            Text("Reviewing a conflict. Choose which copy to keep in the Sync sheet.")
+                .font(.callout)
+            Spacer()
+            Button("Back to Sync") { viewModel.returnToBatchSync() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.1))
     }
 }

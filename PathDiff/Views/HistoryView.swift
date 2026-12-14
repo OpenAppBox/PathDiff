@@ -3,7 +3,9 @@
 //  PathDiff
 //
 
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The Sync History window: every change PathDiff made, with what, when and where, and a
 /// way to revert one.
@@ -324,12 +326,36 @@ private struct HistoryDetailView: View {
                         ? String(localized: "\(DisplayFormat.byteCount(entry.backupBytes)) of previous contents")
                         : (entry.backupNote ?? String(localized: "None"))
                 )
+                if let log = entry.log {
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    GridRow {
+                        Label("Log", systemImage: "list.bullet.rectangle")
+                            .foregroundStyle(.secondary)
+                        Button("Export Log…") { Self.export(log, entry: entry) }
+                            .controlSize(.small)
+                            .help("Save what the sync did, skipped and couldn’t do as a text file")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             }
             .font(.callout)
             .padding(12)
             .cardBackground(cornerRadius: 10)
         }
         .padding(20)
+    }
+
+    static func export(_ log: String, entry: HistoryEntry) {
+        let panel = NSSavePanel()
+        panel.title = String(localized: "Export Log")
+        panel.nameFieldStringValue = "\(entry.leftName) – \(entry.rightName) sync log.txt".replacingOccurrences(of: "/", with: "-")
+        panel.allowedContentTypes = [.plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try Data(log.utf8).write(to: url, options: .atomic)
+        } catch {
+            NSAlert(error: error).runModal()
+        }
     }
 
     private func infoRow(_ title: String, systemImage: String, value: String) -> some View {

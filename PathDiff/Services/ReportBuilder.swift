@@ -35,6 +35,9 @@ nonisolated struct ReportData: Sendable {
     let options: DiffOptions
     let respectsGitIgnore: Bool
     let items: [ReportItem]
+    var heading = "Folder comparison"
+    /// A line under the heading, such as what an export contains.
+    var note: String?
 }
 
 /// Renders the full list of differences (ignoring sidebar filters) for sharing.
@@ -57,8 +60,12 @@ nonisolated enum ReportBuilder {
 
     private static func markdown(_ data: ReportData) -> String {
         var lines: [String] = []
-        lines.append("# Folder comparison")
+        lines.append("# \(data.heading)")
         lines.append("")
+        if let note = data.note {
+            lines.append(note)
+            lines.append("")
+        }
         lines.append("| | |")
         lines.append("| --- | --- |")
         lines.append("| Left | `\(data.leftRoot)` |")
@@ -68,6 +75,8 @@ nonisolated enum ReportBuilder {
         if data.respectsGitIgnore { options.append(".gitignore respected") }
         if data.options.ignoreWhitespace { options.append("whitespace ignored") }
         if data.options.ignoreLineEndings { options.append("line endings ignored") }
+        if data.options.ignoreCase { options.append("letter case ignored") }
+        if data.options.ignoreBlankLines { options.append("blank lines ignored") }
         if data.options.comparisonMethod == .quick { options.append("quick comparison (size and date)") }
         lines.append("| Options | \(options.isEmpty ? "—" : options.joined(separator: ", ")) |")
         lines.append("")
@@ -123,8 +132,14 @@ nonisolated enum ReportBuilder {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private static func escape(_ field: String) -> String {
-        guard field.contains(where: { $0 == "," || $0 == "\"" || $0 == "\n" }) else { return field }
+    /// Quotes a CSV field when needed. A field that a spreadsheet would run as a formula
+    /// (a file named `=HYPERLINK(…)` or `+1.csv`) is prefixed with `'`, so it stays text.
+    static func escape(_ field: String) -> String {
+        var field = field
+        if let first = field.unicodeScalars.first, ["=", "+", "-", "@", "\t", "\r"].contains(first) {
+            field = "'" + field
+        }
+        guard field.contains(where: { $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) else { return field }
         return "\"" + field.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 }

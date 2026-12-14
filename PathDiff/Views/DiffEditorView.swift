@@ -88,6 +88,7 @@ struct DiffEditorView: View {
                 Image(systemName: side == .left ? "l.square.fill" : "r.square.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
                 Text(viewModel.sideName(side))
                     .font(.caption.weight(.semibold))
                 if session.isDirty(side) {

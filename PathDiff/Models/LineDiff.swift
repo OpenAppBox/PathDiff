@@ -74,9 +74,16 @@ nonisolated struct DiffOptions: Sendable, Hashable {
     var ignoreWhitespace = false
     var ignoreLineEndings = false
     var comparisonMethod = ComparisonMethod.contents
+    /// Lines that differ only in letter case count as equal.
+    var ignoreCase = false
+    /// Blank (or whitespace-only) lines are left out of the comparison.
+    var ignoreBlankLines = false
 
     /// Whether files whose bytes differ still need a text-level comparison.
-    var isTextAware: Bool { ignoreWhitespace || ignoreLineEndings }
+    var isTextAware: Bool { ignoreWhitespace || ignoreLineEndings || ignoreCase || ignoreBlankLines }
+
+    /// Whether any option makes lines that aren't byte-for-byte equal count as equal.
+    var ignoresTextDifferences: Bool { ignoreWhitespace || ignoreCase || ignoreBlankLines }
 }
 
 nonisolated struct TextDiff: Sendable, Equatable {

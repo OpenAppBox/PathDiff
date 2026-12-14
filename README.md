@@ -41,7 +41,7 @@ PathDiff sorts every difference into four groups: **modified**, **moved**, **mis
 
 <img src="docs/images/02-code-diff.png" alt="Side-by-side diff of a Swift file in dark mode, with the changed words highlighted and a minimap on the right.">
 
-Side-by-side or unified, with the exact changed words highlighted, syntax colors for about 25 languages and a minimap of every change. Jump from change to change with the keyboard, copy a single block to the other side, or edit both files right in the diff. Saving keeps each file's encoding and line endings.
+Side-by-side or unified, with the exact changed words highlighted, syntax colors for about 25 languages and a minimap of every change. Jump from change to change with the keyboard, find text with ⌘F, copy a single block to the other side, or edit both files right in the diff. Saving keeps each file's encoding, line endings, dates and tags. Two single files can be compared too, even with different names.
 
 ### It knows when a file just moved
 
@@ -77,12 +77,17 @@ Sync one way, mirror, or **merge both ways** so each folder gets what only the o
 - **Revert later.** Sync History keeps backups of what was overwritten, so you can revert a change even after relaunching.
 - **Nothing is deleted outright.** Removed items go to the Trash. Merge Both Ways never removes anything.
 - **No surprises.** The preview stays up to date as files change, and PathDiff never overwrites a file or folder it didn't plan to replace. Folders it couldn't read are left untouched.
+- **Checked before and after.** PathDiff makes sure the copies fit, leaves files that are newer on the destination alone, can read every copy back to verify it, and lists files changed on both sides as conflicts for you to decide.
 
 ### Find exactly what you're looking for
 
 <img src="docs/images/08-file-type-filter.png" alt="The folder tree filtered to videos, with a folder summary of 124 missing files totaling 20.63 GB.">
 
-Filter by file type (photos, videos, audio, documents, code, archives), by kind of change, or by name and path. Select any folder to see what changed inside it, with sizes.
+Filter by file type (photos, videos, audio, documents, code, archives), by size, by date modified, by kind of change, or by name and path. Select any folder to see what changed inside it, with sizes, and export just the changed files to a folder or zip.
+
+### Right where you need it
+
+Control-click two folders or files in the Finder and choose Services ▸ **Compare with PathDiff**, or use Open With. Save the comparisons you come back to, each with its own settings. In Shortcuts, **Count Differences** checks two folders without opening a window, so an automation can tell you when a backup falls behind.
 
 ## Built for big folders
 
@@ -128,7 +133,7 @@ PathDiff is written in Swift with SwiftUI. If you want to look around:
 | Folder | What's inside |
 | --- | --- |
 | `PathDiff/Models` | The comparison tree, text documents and line diffs |
-| `PathDiff/Services` | Scanning and comparing folders, move detection, the diff engine, syntax highlighting, image and media comparison, sync and history |
+| `PathDiff/Services` | Scanning and comparing folders, move detection, the diff engine, syntax highlighting, image and media comparison, sync and history, exporting changed files, and the Services menu and Shortcuts actions |
 | `PathDiff/ViewModels` | Window state, syncing, editing and settings |
 | `PathDiff/Views` | The SwiftUI interface |
 | `PathDiffTests` | The test suite (Swift Testing) |

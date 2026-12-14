@@ -53,6 +53,9 @@ nonisolated struct ItemMetadata: Sendable, Hashable {
     var symlinkDestination: String?
     /// The file system's identifier (inode); changes when a file is replaced.
     var fileIdentifier: UInt64?
+    /// A cloud file (iCloud Drive, Dropbox, OneDrive…) whose contents aren't on this Mac.
+    /// Reading it would download it, so it's compared by size and date only.
+    var isCloudPlaceholder = false
 
     /// Identifies this exact version of a file for caching comparison results.
     var stamp: FileStamp? {

@@ -226,6 +226,8 @@ actor FolderScanner {
 
     private static func cacheKey(for job: ComparisonJob, options: DiffOptions) -> ComparisonKey? {
         guard let left = job.leftMetadata.stamp, let right = job.rightMetadata.stamp else { return nil }
+        // Compared by size and date only; once downloaded, it's read like any other file.
+        guard !job.leftMetadata.isCloudPlaceholder, !job.rightMetadata.isCloudPlaceholder else { return nil }
         // A file modified in the last few seconds can be rewritten within its timestamp's
         // resolution (1–2 s on HFS+, FAT and exFAT) without its stamp changing, so its result
         // isn't remembered yet (like git's "racily clean" check).
@@ -242,11 +244,21 @@ actor FolderScanner {
     ///
     /// With the quick comparison method, files with the same name, size and modification
     /// date are paired as exact moves without being read.
-    func detectMoves(in nodes: [DiffNode], method: ComparisonMethod = .contents) async throws -> MoveMap {
+    ///
+    /// Digests are remembered as soon as each batch is hashed, so a detection that is
+    /// cancelled (the folders changed meanwhile) loses almost nothing: the next one goes on
+    /// from there. `progress` reports the files that still had to be read.
+    func detectMoves(
+        in nodes: [DiffNode],
+        method: ComparisonMethod = .contents,
+        progress: (@Sendable (MoveDetectionProgress) -> Void)? = nil
+    ) async throws -> MoveMap {
         var leftFiles: [MoveCandidate] = []
         var rightFiles: [MoveCandidate] = []
         DiffTree.forEachDepthFirst(nodes) { node in
             guard !node.isDirectory, !node.isSymlink else { return }
+            // Files that aren't downloaded can't be read without downloading them.
+            if node.leftMetadata?.isCloudPlaceholder == true || node.rightMetadata?.isCloudPlaceholder == true { return }
             if node.status == .leftOnly, let url = node.leftURL, let metadata = node.leftMetadata {
                 leftFiles.append(MoveCandidate(path: node.relativePath, name: node.name, url: url, metadata: metadata))
             } else if node.status == .rightOnly, let url = node.rightURL, let metadata = node.rightMetadata {
@@ -275,7 +287,7 @@ actor FolderScanner {
         let leftSizes = Set(hashableLeft.map(\.metadata.size))
         let toHash = hashableLeft.filter { $0.metadata.size > 0 && rightSizes.contains($0.metadata.size) }.map { ("L:", $0) }
             + hashableRight.filter { $0.metadata.size > 0 && leftSizes.contains($0.metadata.size) }.map { ("R:", $0) }
-        let digests = try await digests(for: toHash)
+        let digests = try await digests(for: toHash, progress: progress)
 
         var rightByDigest: [SHA256.Digest: [MoveCandidate]] = [:]
         for candidate in hashableRight {
@@ -327,7 +339,10 @@ actor FolderScanner {
         return map
     }
 
-    private func digests(for candidates: [(String, MoveCandidate)]) async throws -> [String: SHA256.Digest] {
+    private func digests(
+        for candidates: [(String, MoveCandidate)],
+        progress: (@Sendable (MoveDetectionProgress) -> Void)?
+    ) async throws -> [String: SHA256.Digest] {
         var result: [String: SHA256.Digest] = [:]
         var missing: [(String, MoveCandidate)] = []
         for (prefix, candidate) in candidates {
@@ -338,16 +353,42 @@ actor FolderScanner {
                 missing.append((prefix, candidate))
             }
         }
+        guard !missing.isEmpty else { return result }
         missing.sort { ($0.1.metadata.fileIdentifier ?? 0) < ($1.1.metadata.fileIdentifier ?? 0) }
-        let computed = try await ScanEngine.computeDigests(missing.map { ($0.0 + $0.1.path, $0.1.url) })
+        var stamps: [String: FileStamp] = [:]
         for (prefix, candidate) in missing {
-            let key = prefix + candidate.path
-            guard let digest = computed[key] else { continue }
-            result[key] = digest
-            if let stamp = candidate.metadata.stamp { digestCache[key] = (stamp, digest) }
+            if let stamp = candidate.metadata.stamp { stamps[prefix + candidate.path] = stamp }
         }
+        let total = MoveDetectionProgress(hashedFiles: 0, totalFiles: missing.count, totalBytes: missing.reduce(0) { $0 + $1.1.metadata.size })
+        progress?(total)
+        let hashed = Mutex(0)
+        let stampsByKey = stamps
+        let computed = try await ScanEngine.computeDigests(missing.map { ($0.0 + $0.1.path, $0.1.url) }) { [weak self] batch in
+            await self?.remember(batch, stamps: stampsByKey)
+            let done = hashed.withLock { count in
+                count += batch.count
+                return count
+            }
+            var update = total
+            update.hashedFiles = done
+            progress?(update)
+        }
+        result.merge(computed) { _, new in new }
         return result
     }
+
+    private func remember(_ batch: [(String, SHA256.Digest)], stamps: [String: FileStamp]) {
+        for (key, digest) in batch {
+            if let stamp = stamps[key] { digestCache[key] = (stamp, digest) }
+        }
+    }
+}
+
+/// How far move detection has got in reading files it hadn't read before.
+nonisolated struct MoveDetectionProgress: Sendable, Equatable {
+    var hashedFiles: Int
+    var totalFiles: Int
+    var totalBytes: Int64
 }
 
 nonisolated struct MoveCandidate: Sendable {
@@ -382,6 +423,8 @@ nonisolated enum ScanEngine {
         .isDirectoryKey,
         .isSymbolicLinkKey,
         .isRegularFileKey,
+        // Zero for a cloud file that isn't downloaded, which is then checked further.
+        .fileAllocatedSizeKey,
         .fileSizeKey,
         .contentModificationDateKey,
         .fileIdentifierKey,
@@ -459,6 +502,14 @@ nonisolated enum ScanEngine {
         for childURL in contents {
             guard let metadata = readMetadata(at: childURL) else { continue }
             let name = childURL.lastPathComponent
+            // A copy or save that was interrupted (a crash, a disconnected drive) can leave
+            // its temporary file behind. Old ones are removed; recent ones may belong to a
+            // copy still running, so they're only ignored.
+            if isLeftoverTemporaryFile(name), metadata.kind == .file,
+               let modified = metadata.modificationDate, modified < Date.now.addingTimeInterval(-leftoverTemporaryFileAge),
+               (try? FileManager().removeItem(at: childURL)) != nil {
+                continue
+            }
             let path = joinPath(relativePath, name)
             let isDirectory = metadata.kind == .directory
             if isIgnored(name: name, path: path, isDirectory: isDirectory, rules: rules, gitIgnore: stack) {
@@ -496,7 +547,21 @@ nonisolated enum ScanEngine {
         return items
     }
 
+    /// Temporary files older than this are left over from an interrupted copy or save.
+    static let leftoverTemporaryFileAge: TimeInterval = 24 * 60 * 60
+
+    /// PathDiff's own temporary files: `.<name>.pathdiff-<UUID>` next to the file being written.
+    static func isLeftoverTemporaryFile(_ name: String) -> Bool {
+        let marker = ".pathdiff-"
+        guard name.hasPrefix("."), name.utf8.count > marker.utf8.count + 36,
+              UUID(uuidString: String(name.suffix(36))) != nil
+        else { return false }
+        return name.dropLast(36).hasSuffix(marker)
+    }
+
     static func isIgnored(name: String, path: String, isDirectory: Bool, rules: ScanRules, gitIgnore: GitIgnoreStack) -> Bool {
+        // Never compared or synced, whatever the ignore list says.
+        if !isDirectory && isLeftoverTemporaryFile(name) { return true }
         if rules.matcher.isIgnored(name: name, relativePath: path, isDirectory: isDirectory) { return true }
         return rules.respectsGitIgnore && gitIgnore.isIgnored(relativePath: path, name: name, isDirectory: isDirectory)
     }
@@ -534,8 +599,19 @@ nonisolated enum ScanEngine {
             kind: .file,
             size: Int64(values.fileSize ?? 0),
             modificationDate: values.contentModificationDate,
-            fileIdentifier: values.fileIdentifier
+            fileIdentifier: values.fileIdentifier,
+            // Only a file with no blocks on disk can be a placeholder; checking just those
+            // keeps the extra system call off the scan's hot path.
+            isCloudPlaceholder: values.fileAllocatedSize == 0 && (values.fileSize ?? 0) > 0 && isDataless(url)
         )
+    }
+
+    /// Whether a file's contents live only in the cloud (`SF_DATALESS`): opening it would
+    /// make the system download it.
+    static func isDataless(_ url: URL) -> Bool {
+        var info = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path in path.map { lstat($0, &info) } ?? -1 }
+        return result == 0 && info.st_flags & UInt32(SF_DATALESS) != 0
     }
 
     // MARK: Comparing
@@ -737,17 +813,27 @@ nonisolated enum ScanEngine {
 
     // MARK: Move helpers
 
+    /// Hashes files in small batches, a few at a time; each finished batch goes to `onBatch`
+    /// right away, so work done before a cancellation isn't lost.
     @concurrent
-    static func computeDigests(_ files: [(key: String, url: URL)]) async throws -> [String: SHA256.Digest] {
+    static func computeDigests(
+        _ files: [(key: String, url: URL)],
+        onBatch: (@Sendable ([(String, SHA256.Digest)]) async -> Void)? = nil
+    ) async throws -> [String: SHA256.Digest] {
         guard !files.isEmpty else { return [:] }
-        let workerCount = min(files.count, ioWorkerCount)
-        let cursor = WorkCursor()
+        let batchSize = 16
+        let batches = stride(from: 0, to: files.count, by: batchSize).map { $0..<min($0 + batchSize, files.count) }
+        let workerCount = min(batches.count, ioWorkerCount)
         return try await withThrowingTaskGroup(of: [(String, SHA256.Digest)].self) { group in
-            for _ in 0..<workerCount {
+            var next = 0
+            func addNext() {
+                guard next < batches.count else { return }
+                let range = batches[next]
+                next += 1
                 group.addTask {
                     let buffers = FileComparator.Buffers()
                     var local: [(String, SHA256.Digest)] = []
-                    while let index = cursor.next(below: files.count) {
+                    for index in range {
                         try Task.checkCancellation()
                         if let digest = FileComparator.digest(of: files[index].url, buffers: buffers) {
                             local.append((files[index].key, digest))
@@ -756,9 +842,12 @@ nonisolated enum ScanEngine {
                     return local
                 }
             }
+            for _ in 0..<workerCount { addNext() }
             var result: [String: SHA256.Digest] = [:]
-            for try await batch in group {
+            while let batch = try await group.next() {
                 for (key, digest) in batch { result[key] = digest }
+                await onBatch?(batch)
+                addNext()
             }
             return result
         }
@@ -802,15 +891,39 @@ nonisolated enum ScanEngine {
             guard lefts.count == 1, let rights = rightByName[name], rights.count == 1 else { continue }
             let leftFile = lefts[0]
             let rightFile = rights[0]
-            if MediaKind(path: name) == .image,
-               let leftDate = MediaInspector.captureDate(of: leftFile.url),
-               let rightDate = MediaInspector.captureDate(of: rightFile.url),
-               leftDate != rightDate {
+            switch MediaKind(path: name) {
+            case .image:
+                if let leftDate = MediaInspector.captureDate(of: leftFile.url),
+                   let rightDate = MediaInspector.captureDate(of: rightFile.url),
+                   leftDate != rightDate {
+                    continue
+                }
+            case .video, .audio:
+                // A name like "clip.mov" or "track01.m4a" says little. Only an edit of the same
+                // recording keeps its length and recording date.
+                guard await isSameRecording(leftFile.url, rightFile.url) else { continue }
+            case nil:
                 continue
             }
             pairs.append((leftFile.path, rightFile.path))
         }
         return pairs
+    }
+
+    /// Whether two videos (or audio files) are readable as media, about equally long (within
+    /// half a second or 0.5%, which re-encoding can change) and, when both say, recorded at the
+    /// same moment.
+    static func isSameRecording(_ left: URL, _ right: URL) async -> Bool {
+        guard let leftTiming = await MediaInspector.timing(of: left),
+              let rightTiming = await MediaInspector.timing(of: right)
+        else { return false }
+        let tolerance = max(0.5, max(leftTiming.duration, rightTiming.duration) * 0.005)
+        guard abs(leftTiming.duration - rightTiming.duration) <= tolerance else { return false }
+        if let leftDate = leftTiming.recorded, let rightDate = rightTiming.recorded,
+           abs(leftDate.timeIntervalSince(rightDate)) > 1 {
+            return false
+        }
+        return true
     }
 
     /// Lines-in-common ratio required to call a same-named file "moved and edited".
@@ -970,6 +1083,10 @@ nonisolated enum FileComparator {
         if leftMetadata.kind == .symlink || rightMetadata.kind == .symlink {
             return leftMetadata.kind == rightMetadata.kind
                 && leftMetadata.symlinkDestination == rightMetadata.symlinkDestination
+        }
+        // Not downloaded: reading would download it, so size and date decide.
+        if leftMetadata.isCloudPlaceholder || rightMetadata.isCloudPlaceholder {
+            return leftMetadata.size == rightMetadata.size && ComparisonMethod.haveSameModificationDate(leftMetadata, rightMetadata)
         }
         if options.comparisonMethod == .quick, leftMetadata.size == rightMetadata.size,
            ComparisonMethod.haveSameModificationDate(leftMetadata, rightMetadata) {

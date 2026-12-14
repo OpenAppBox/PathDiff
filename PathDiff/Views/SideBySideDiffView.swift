@@ -3,6 +3,7 @@
 //  PathDiff
 //
 
+import AppKit
 import SwiftUI
 
 /// Left file vs. right file, line by line, side by side or unified, with a minimap.
@@ -19,6 +20,8 @@ struct SideBySideDiffView: View {
     /// Scroll position for the minimap's viewport, kept out of this view's state so that
     /// scrolling doesn't re-evaluate the row list.
     @State private var scrollTracker = ScrollTracker()
+    /// The row list has the keyboard focus, so ⌘C copies the selected lines.
+    @FocusState private var isListFocused: Bool
 
     static let centerColumnWidth: CGFloat = 48
     static let minimapWidth: CGFloat = 64
@@ -37,6 +40,10 @@ struct SideBySideDiffView: View {
                 NoticeBanner(text: notice.text, systemImage: notice.symbol)
                 Divider()
             }
+            if viewModel.find.isVisible {
+                DiffFindBar(viewModel: viewModel)
+                Divider()
+            }
             ScrollViewReader { proxy in
                 HStack(spacing: 0) {
                     rows
@@ -46,7 +53,9 @@ struct SideBySideDiffView: View {
                             items: viewModel.displayItems,
                             lines: diff.lines,
                             currentHunk: viewModel.currentHunkIndex,
-                            tracker: scrollTracker
+                            tracker: scrollTracker,
+                            changeCount: diff.hunks.count,
+                            onStep: { step in step > 0 ? viewModel.goToNextChange() : viewModel.goToPreviousChange() }
                         ) { fraction in
                             let items = viewModel.displayItems
                             guard !items.isEmpty else { return }
@@ -87,13 +96,19 @@ struct SideBySideDiffView: View {
                             wrapLines: settings.wrapLines,
                             isHunkStart: isHunkStart(line),
                             isCurrentHunk: line.hunkIndex != nil && line.hunkIndex == viewModel.currentHunkIndex,
-                            canApply: canApply
+                            canApply: canApply,
+                            find: viewModel.findHighlights(forRow: index),
+                            selectedSide: selectedSide(index)
                         ) { direction in
                             if let hunk = line.hunkIndex {
                                 viewModel.applyHunk(at: hunk, direction: direction)
                             }
                         } onFocus: {
                             if let hunk = line.hunkIndex { viewModel.focusHunk(hunk) }
+                        } onLineNumber: { side in
+                            clickLineNumber(index, side: side)
+                        } onCopyLines: { side in
+                            viewModel.copyLines(side: side, clickedRow: index)
                         }
                         .equatable()
                     case .unified(let index, let part):
@@ -109,13 +124,19 @@ struct SideBySideDiffView: View {
                             wrapLines: settings.wrapLines,
                             isHunkStart: item.id == hunkStartID(line),
                             isCurrentHunk: line.hunkIndex != nil && line.hunkIndex == viewModel.currentHunkIndex,
-                            canApply: canApply
+                            canApply: canApply,
+                            find: viewModel.findHighlights(forRow: index),
+                            selectedSide: selectedSide(index)
                         ) { direction in
                             if let hunk = line.hunkIndex {
                                 viewModel.applyHunk(at: hunk, direction: direction)
                             }
                         } onFocus: {
                             if let hunk = line.hunkIndex { viewModel.focusHunk(hunk) }
+                        } onLineNumber: { side in
+                            clickLineNumber(index, side: side)
+                        } onCopyLines: { side in
+                            viewModel.copyLines(side: side, clickedRow: index)
                         }
                         .equatable()
                     case .fold(let range):
@@ -126,6 +147,13 @@ struct SideBySideDiffView: View {
                 }
             }
         }
+        .focusable()
+        .focused($isListFocused)
+        .focusEffectDisabled()
+        .onCopyCommand {
+            guard let text = viewModel.selectedLinesText else { return [] }
+            return [NSItemProvider(object: text as NSString)]
+        }
         .onScrollGeometryChange(for: ScrollTracker.Viewport.self) { geometry in
             let height = max(geometry.contentSize.height, 1)
             return ScrollTracker.Viewport(
@@ -135,6 +163,17 @@ struct SideBySideDiffView: View {
         } action: { _, viewport in
             tracker.viewport = viewport
         }
+    }
+
+    private func selectedSide(_ row: Int) -> Side? {
+        guard let selection = viewModel.lineSelection, selection.rows.contains(row) else { return nil }
+        return selection.side
+    }
+
+    private func clickLineNumber(_ row: Int, side: Side) {
+        let flags = NSEvent.modifierFlags
+        viewModel.clickLineNumber(row: row, side: side, extending: flags.contains(.shift), toggling: flags.contains(.command))
+        isListFocused = true
     }
 
     private func isHunkStart(_ line: LineDiff) -> Bool {
@@ -157,6 +196,9 @@ struct SideBySideDiffView: View {
         guard !diff.hasTextualChanges else { return nil }
         if (viewModel.activeDiffNode ?? node).status == .identical {
             return (String(localized: "The files are identical."), "checkmark.circle")
+        }
+        if diff.options.ignoreCase || diff.options.ignoreBlankLines {
+            return (String(localized: "No differences other than the ones Settings → Comparison ignores (whitespace, letter case or blank lines)."), "info.circle")
         }
         if diff.options.ignoreWhitespace {
             return (String(localized: "No differences other than whitespace (Ignore Whitespace is on)."), "info.circle")
@@ -280,6 +322,7 @@ private struct DiffHeaderBar: View {
                 Image(systemName: "ellipsis")
             }
             .menuIndicator(.hidden)
+            .accessibilityLabel("View Options")
             .fixedSize()
             .help("View Options")
         }
@@ -302,6 +345,7 @@ private struct DiffHeaderBar: View {
                         .contentShape(Rectangle())
                 }
                 .help("Previous Change (⌥⌘↑)")
+                .accessibilityLabel("Previous Change")
 
                 positionText
                     .font(.callout.monospacedDigit())
@@ -317,6 +361,7 @@ private struct DiffHeaderBar: View {
                         .contentShape(Rectangle())
                 }
                 .help("Next Change (⌥⌘↓)")
+                .accessibilityLabel("Next Change")
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
@@ -364,6 +409,7 @@ private struct PaneTitleBar: View {
             Image(systemName: side == .left ? "l.square.fill" : "r.square.fill")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
             Text(viewModel.sideName(side))
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
@@ -502,11 +548,17 @@ struct DiffRowView: View, Equatable {
     let isHunkStart: Bool
     let isCurrentHunk: Bool
     let canApply: Bool
+    let find: RowFindHighlights
+    let selectedSide: Side?
     let onApply: (SyncDirection) -> Void
     let onFocus: () -> Void
+    let onLineNumber: (Side) -> Void
+    let onCopyLines: (Side) -> Void
 
     static func == (lhs: DiffRowView, rhs: DiffRowView) -> Bool {
         lhs.line == rhs.line
+            && lhs.find == rhs.find
+            && lhs.selectedSide == rhs.selectedSide
             && lhs.leftSyntax == rhs.leftSyntax
             && lhs.rightSyntax == rhs.rightSyntax
             && lhs.fontSize == rhs.fontSize
@@ -531,6 +583,11 @@ struct DiffRowView: View, Equatable {
                     .frame(height: 1)
             }
         }
+        .modifier(DiffRowAccessibility(
+            label: DiffAccessibility.label(for: line), line: line, find: find,
+            isCurrentHunk: isCurrentHunk, canApply: canApply,
+            onApply: onApply, onFocus: onFocus, onCopyLines: onCopyLines
+        ))
     }
 
     private func half(_ side: Side) -> some View {
@@ -545,7 +602,11 @@ struct DiffRowView: View, Equatable {
                 .padding(.trailing, 5)
                 .padding(.vertical, 1)
                 .frame(maxHeight: .infinity, alignment: .top)
-                .background(isChanged ? (side == .left ? DiffPalette.deletedGutter : DiffPalette.addedGutter) : .clear)
+                .background(selectedSide == side
+                    ? DiffPalette.selectedLineNumber
+                    : (isChanged ? (side == .left ? DiffPalette.deletedGutter : DiffPalette.addedGutter) : .clear))
+                .contentShape(Rectangle())
+                .onTapGesture { if content != nil { onLineNumber(side) } }
             Rectangle()
                 .fill(markerColor(side))
                 .frame(width: 3)
@@ -568,6 +629,7 @@ struct DiffRowView: View, Equatable {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(background(side, hasContent: content != nil))
+        .contextMenu { CopyLinesMenu(onCopyLines: onCopyLines) }
     }
 
     private var centerColumn: some View {
@@ -618,7 +680,10 @@ struct DiffRowView: View, Equatable {
     private func attributedContent(_ content: String, side: Side) -> AttributedString {
         let highlights = side == .left ? line.leftHighlights : line.rightHighlights
         let color = side == .left ? DiffPalette.deletedHighlight : DiffPalette.addedHighlight
-        return DiffTextRenderer.attributed(content, highlights: highlights, highlightColor: color, syntax: side == .left ? leftSyntax : rightSyntax)
+        return DiffTextRenderer.attributed(
+            content, highlights: highlights, highlightColor: color, syntax: side == .left ? leftSyntax : rightSyntax,
+            find: find.ranges(side), currentFind: find.currentRange(side)
+        )
     }
 }
 
@@ -670,11 +735,17 @@ struct UnifiedRowView: View, Equatable {
     let isHunkStart: Bool
     let isCurrentHunk: Bool
     let canApply: Bool
+    let find: RowFindHighlights
+    let selectedSide: Side?
     let onApply: (SyncDirection) -> Void
     let onFocus: () -> Void
+    let onLineNumber: (Side) -> Void
+    let onCopyLines: (Side) -> Void
 
     static func == (lhs: UnifiedRowView, rhs: UnifiedRowView) -> Bool {
         lhs.line == rhs.line
+            && lhs.find == rhs.find
+            && lhs.selectedSide == rhs.selectedSide
             && lhs.part == rhs.part
             && lhs.syntax == rhs.syntax
             && lhs.fontSize == rhs.fontSize
@@ -691,8 +762,8 @@ struct UnifiedRowView: View, Equatable {
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            number(part == .added ? nil : line.leftLineNumber)
-            number(part == .removed ? nil : line.rightLineNumber)
+            number(part == .added ? nil : line.leftLineNumber, side: .left)
+            number(part == .removed ? nil : line.rightLineNumber, side: .right)
             ZStack {
                 if line.type != .unchanged {
                     Rectangle().fill(isCurrentHunk ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.06))
@@ -717,7 +788,9 @@ struct UnifiedRowView: View, Equatable {
                 content,
                 highlights: part == .removed ? line.leftHighlights : (part == .added ? line.rightHighlights : []),
                 highlightColor: part == .removed ? DiffPalette.deletedHighlight : DiffPalette.addedHighlight,
-                syntax: syntax
+                syntax: syntax,
+                find: find.ranges(shownSide),
+                currentFind: find.currentRange(shownSide)
             ))
             .font(.system(size: fontSize, design: .monospaced))
             .lineLimit(wrapLines ? nil : 1)
@@ -731,6 +804,7 @@ struct UnifiedRowView: View, Equatable {
         }
         .fixedSize(horizontal: false, vertical: true)
         .background(background)
+        .contextMenu { CopyLinesMenu(onCopyLines: onCopyLines) }
         .overlay(alignment: .top) {
             if isHunkStart {
                 Rectangle()
@@ -738,15 +812,32 @@ struct UnifiedRowView: View, Equatable {
                     .frame(height: 1)
             }
         }
+        .modifier(DiffRowAccessibility(
+            label: DiffAccessibility.label(for: line, part: part), line: line, find: find,
+            isCurrentHunk: isCurrentHunk, canApply: canApply,
+            onApply: onApply, onFocus: onFocus, onCopyLines: onCopyLines
+        ))
     }
 
-    private func number(_ value: Int?) -> some View {
+    /// The side whose text this row shows (context rows show the left line when there is one).
+    private var shownSide: Side {
+        switch part {
+        case .removed: .left
+        case .added: .right
+        case .context: line.leftContent != nil ? .left : .right
+        }
+    }
+
+    private func number(_ value: Int?, side: Side) -> some View {
         Text(value.map(String.init) ?? "")
             .font(.system(size: max(fontSize - 1, 7), design: .monospaced))
             .foregroundStyle(part == .context ? AnyShapeStyle(.tertiary) : AnyShapeStyle(markerColor))
             .frame(width: gutterWidth, alignment: .trailing)
             .padding(.trailing, 4)
             .padding(.vertical, 1)
+            .background(selectedSide == side && value != nil ? DiffPalette.selectedLineNumber : .clear)
+            .contentShape(Rectangle())
+            .onTapGesture { if value != nil { onLineNumber(side) } }
     }
 
     private var marker: String {
@@ -769,6 +860,124 @@ struct UnifiedRowView: View, Equatable {
         }
     }
 
+}
+
+/// Find in the diff: the search field, where to search, options, the match count and
+/// previous / next.
+private struct DiffFindBar: View {
+    let viewModel: DiffViewModel
+    @FocusState private var isFieldFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Find in Diff", text: Binding(
+                get: { viewModel.find.options.query },
+                set: { query in viewModel.updateFind { $0.query = query } }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 160, maxWidth: 320)
+            .focused($isFieldFocused)
+            .onSubmit {
+                if NSEvent.modifierFlags.contains(.shift) { viewModel.findPrevious() } else { viewModel.findNext() }
+            }
+            .onKeyPress(.escape) {
+                viewModel.hideFind()
+                return .handled
+            }
+            Picker("Search In", selection: Binding(
+                get: { viewModel.find.options.scope },
+                set: { scope in viewModel.updateFind { $0.scope = scope } }
+            )) {
+                Text("Both Sides").tag(FindScope.both)
+                Text(verbatim: viewModel.sideName(.left)).tag(FindScope.left)
+                Text(verbatim: viewModel.sideName(.right)).tag(FindScope.right)
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            Toggle("Match Case", isOn: Binding(
+                get: { viewModel.find.options.matchCase },
+                set: { value in viewModel.updateFind { $0.matchCase = value } }
+            ))
+            .toggleStyle(.button)
+            Toggle("Whole Words", isOn: Binding(
+                get: { viewModel.find.options.wholeWord },
+                set: { value in viewModel.updateFind { $0.wholeWord = value } }
+            ))
+            .toggleStyle(.button)
+            if let status = viewModel.findStatus {
+                Text(status)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            } else if viewModel.find.isSearching {
+                ProgressView().controlSize(.small)
+            }
+            ControlGroup {
+                Button("Previous Match", systemImage: "chevron.left") { viewModel.findPrevious() }
+                Button("Next Match", systemImage: "chevron.right") { viewModel.findNext() }
+            }
+            .labelStyle(.iconOnly)
+            .fixedSize()
+            .disabled(viewModel.find.matches.isEmpty)
+            Spacer(minLength: 0)
+            Button("Done") { viewModel.hideFind() }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.bar)
+        .onAppear { isFieldFocused = true }
+        .onChange(of: viewModel.findFocusRequest) { isFieldFocused = true }
+    }
+}
+
+/// One VoiceOver element per diff row: what changed and the text, whether it holds a Find
+/// match, and the row's actions (copy the change across, copy lines), since the row's
+/// buttons and line numbers are hidden inside it.
+private struct DiffRowAccessibility: ViewModifier {
+    let label: String
+    let line: LineDiff
+    let find: RowFindHighlights
+    let isCurrentHunk: Bool
+    let canApply: Bool
+    let onApply: (SyncDirection) -> Void
+    let onFocus: () -> Void
+    let onCopyLines: (Side) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: label))
+            .accessibilityValue(Text(verbatim: DiffAccessibility.findValue(find)))
+            .accessibilityAddTraits(isCurrentHunk ? .isSelected : [])
+            .accessibilityAction { onFocus() }
+            .accessibilityActions {
+                if line.hunkIndex != nil && canApply {
+                    Button("Copy change to right") { onApply(.leftToRight) }
+                    Button("Copy change to left") { onApply(.rightToLeft) }
+                }
+                if line.leftContent != nil {
+                    Button("Copy Left Lines") { onCopyLines(.left) }
+                }
+                if line.rightContent != nil {
+                    Button("Copy Right Lines") { onCopyLines(.right) }
+                }
+            }
+    }
+}
+
+/// "Copy Left Lines" and "Copy Right Lines" in a row's context menu.
+struct CopyLinesMenu: View {
+    let onCopyLines: (Side) -> Void
+
+    var body: some View {
+        Button("Copy Left Lines") { onCopyLines(.left) }
+        Button("Copy Right Lines") { onCopyLines(.right) }
+    }
 }
 
 /// The ← / → button that copies one change block to the other side.

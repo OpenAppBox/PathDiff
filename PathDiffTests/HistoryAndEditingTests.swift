@@ -125,7 +125,7 @@ struct SyncHistoryTests {
         viewModel.beginBatchSync()
         viewModel.updateBatchSync { $0.options.deleteExtras = true }
         viewModel.runBatchSync()
-        try await waitUntil("sync") { viewModel.batchSync == nil && !viewModel.isPerformingFileOperation }
+        try await waitUntil("sync") { viewModel.batchSync?.result != nil && !viewModel.isPerformingFileOperation }
         #expect(contents(of: fixture.right) == contents(of: fixture.left))
         await history.flush()
 

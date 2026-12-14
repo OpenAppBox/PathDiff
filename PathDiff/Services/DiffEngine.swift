@@ -16,7 +16,7 @@ nonisolated enum DiffEngine {
     static let minimumIntraLineSimilarity = 0.35
 
     @concurrent
-    static func computeDiff(for node: DiffNode, options: DiffOptions, highlightSyntax: Bool = false) async -> FileDiffContent {
+    static func computeDiff(for node: DiffNode, options: DiffOptions, highlightSyntax: Bool = false, encoding: String.Encoding? = nil) async -> FileDiffContent {
         if node.status == .ignored { return .ignored }
         if node.hasKindMismatch { return .typeMismatch }
         if node.isDirectory { return .directory }
@@ -46,8 +46,9 @@ nonisolated enum DiffEngine {
             let rightData = try node.rightURL.map { try Data(contentsOf: $0) }
             try Task.checkCancellation()
 
-            let leftDocument = leftData.flatMap(TextDocument.decode)
-            let rightDocument = rightData.flatMap(TextDocument.decode)
+            // A chosen encoding applies to both sides; a side it can't decode is detected.
+            let leftDocument = leftData.flatMap { TextDocument.decode($0, encoding: encoding) }
+            let rightDocument = rightData.flatMap { TextDocument.decode($0, encoding: encoding) }
             let leftIsBinary = leftData != nil && leftDocument == nil
             let rightIsBinary = rightData != nil && rightDocument == nil
             if leftIsBinary || rightIsBinary {
@@ -85,16 +86,28 @@ nonisolated enum DiffEngine {
 
     /// The string each line is compared by.
     static func comparisonKey(for line: String, options: DiffOptions) -> String {
-        guard options.ignoreWhitespace else { return line }
-        var scalars = String.UnicodeScalarView()
-        for scalar in line.unicodeScalars where !scalar.properties.isWhitespace {
-            scalars.append(scalar)
+        var key = line
+        if options.ignoreWhitespace {
+            var scalars = String.UnicodeScalarView()
+            for scalar in line.unicodeScalars where !scalar.properties.isWhitespace {
+                scalars.append(scalar)
+            }
+            key = String(scalars)
         }
-        return String(scalars)
+        return options.ignoreCase ? key.lowercased() : key
     }
 
+    /// Whether a line is left out of the comparison when blank lines are ignored.
+    static func isBlank(_ line: String) -> Bool {
+        line.unicodeScalars.allSatisfy(\.properties.isWhitespace)
+    }
+
+    /// The keys a file is compared by: one per line, without blank lines when those are ignored.
     static func comparisonKeys(for lines: [String], options: DiffOptions) -> [String] {
-        lines.map { comparisonKey(for: $0, options: options) }
+        if options.ignoreBlankLines {
+            return lines.compactMap { isBlank($0) ? nil : comparisonKey(for: $0, options: options) }
+        }
+        return lines.map { comparisonKey(for: $0, options: options) }
     }
 
     static func makeTextDiff(left: TextDocument?, right: TextDocument?, options: DiffOptions) -> TextDiff {
@@ -109,8 +122,12 @@ nonisolated enum DiffEngine {
             symbols[key] = next
             return next
         }
-        let leftSymbols = leftLines.map(symbol(for:))
-        let rightSymbols = rightLines.map(symbol(for:))
+        // When blank lines are ignored they are left out of the comparison; their line
+        // numbers are kept, and they are shown as unchanged rows between the others.
+        let leftKept = options.ignoreBlankLines ? leftLines.indices.filter { !isBlank(leftLines[$0]) } : Array(leftLines.indices)
+        let rightKept = options.ignoreBlankLines ? rightLines.indices.filter { !isBlank(rightLines[$0]) } : Array(rightLines.indices)
+        let leftSymbols = leftKept.map { symbol(for: leftLines[$0]) }
+        let rightSymbols = rightKept.map { symbol(for: rightLines[$0]) }
         let runs = MyersDiff.diff(leftSymbols, rightSymbols)
 
         var rows: [LineDiff] = []
@@ -118,39 +135,76 @@ nonisolated enum DiffEngine {
         var hunks: [DiffHunk] = []
         var leftIndex = 0
         var rightIndex = 0
+        var leftKeptIndex = 0
+        var rightKeptIndex = 0
         var runIndex = 0
+
+        /// Adds the ignored blank lines before `leftEnd` and `rightEnd` as unchanged rows,
+        /// side by side where both sides have one.
+        func addBlankLines(toLeft leftEnd: Int, right rightEnd: Int) {
+            while leftIndex < leftEnd || rightIndex < rightEnd {
+                let left = leftIndex < leftEnd ? leftIndex : nil
+                let right = rightIndex < rightEnd ? rightIndex : nil
+                rows.append(LineDiff(
+                    id: rows.count,
+                    leftLineNumber: left.map { $0 + 1 },
+                    rightLineNumber: right.map { $0 + 1 },
+                    leftContent: left.map { leftLines[$0] },
+                    rightContent: right.map { rightLines[$0] },
+                    type: .unchanged,
+                    hunkIndex: nil
+                ))
+                if left != nil { leftIndex += 1 }
+                if right != nil { rightIndex += 1 }
+            }
+        }
 
         while runIndex < runs.count {
             let run = runs[runIndex]
             if run.operation == .equal {
-                for offset in 0..<run.count {
+                for _ in 0..<run.count {
+                    let left = leftKept[leftKeptIndex]
+                    let right = rightKept[rightKeptIndex]
+                    addBlankLines(toLeft: left, right: right)
                     rows.append(LineDiff(
                         id: rows.count,
-                        leftLineNumber: leftIndex + offset + 1,
-                        rightLineNumber: rightIndex + offset + 1,
-                        leftContent: leftLines[leftIndex + offset],
-                        rightContent: rightLines[rightIndex + offset],
+                        leftLineNumber: left + 1,
+                        rightLineNumber: right + 1,
+                        leftContent: leftLines[left],
+                        rightContent: rightLines[right],
                         type: .unchanged,
                         hunkIndex: nil
                     ))
+                    leftIndex = left + 1
+                    rightIndex = right + 1
+                    leftKeptIndex += 1
+                    rightKeptIndex += 1
                 }
-                leftIndex += run.count
-                rightIndex += run.count
                 runIndex += 1
                 continue
             }
 
             // Gather the whole change region between two equal runs.
-            var deleted = 0
-            var inserted = 0
+            var deletedKept = 0
+            var insertedKept = 0
             while runIndex < runs.count, runs[runIndex].operation != .equal {
                 if runs[runIndex].operation == .delete {
-                    deleted += runs[runIndex].count
+                    deletedKept += runs[runIndex].count
                 } else {
-                    inserted += runs[runIndex].count
+                    insertedKept += runs[runIndex].count
                 }
                 runIndex += 1
             }
+            // The change spans from its first to its last compared line on each side; blank
+            // lines inside it are part of it, those before it are shown as unchanged.
+            addBlankLines(
+                toLeft: deletedKept > 0 ? leftKept[leftKeptIndex] : leftIndex,
+                right: insertedKept > 0 ? rightKept[rightKeptIndex] : rightIndex
+            )
+            let deleted = deletedKept > 0 ? leftKept[leftKeptIndex + deletedKept - 1] + 1 - leftIndex : 0
+            let inserted = insertedKept > 0 ? rightKept[rightKeptIndex + insertedKept - 1] + 1 - rightIndex : 0
+            leftKeptIndex += deletedKept
+            rightKeptIndex += insertedKept
 
             let hunkIndex = hunks.count
             let firstRow = rows.count
@@ -187,6 +241,7 @@ nonisolated enum DiffEngine {
             leftIndex += deleted
             rightIndex += inserted
         }
+        addBlankLines(toLeft: leftLines.count, right: rightLines.count)
 
         return TextDiff(left: left, right: right, options: options, lines: rows, hunks: hunks)
     }

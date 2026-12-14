@@ -67,6 +67,14 @@ final class SyncHistory {
     /// Records an operation. `snapshots` are the previous states of the touched paths (an
     /// empty array is fine for pure renames); `nil` means no backup could be kept.
     @discardableResult
+    /// Logs are kept with the history index; very long ones keep their first lines.
+    nonisolated static func truncatedLog(_ log: String) -> String {
+        let limit = 2_000
+        let lines = log.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count > limit else { return log }
+        return lines.prefix(limit).joined(separator: "\n") + "\n… \(lines.count - limit) more lines\n"
+    }
+
     func record(
         id: UUID = UUID(),
         _ draft: HistoryDraft,
@@ -74,7 +82,9 @@ final class SyncHistory {
         rightRoot: URL,
         snapshots: [FileSnapshot]?,
         renames: [HistoryRename] = [],
-        backupNote: String? = nil
+        trashed: [TrashedItem] = [],
+        backupNote: String? = nil,
+        accessURLs: (left: URL, right: URL)? = nil
     ) -> UUID {
         let entry = HistoryEntry(
             id: id,
@@ -83,18 +93,20 @@ final class SyncHistory {
             title: draft.title,
             leftRoot: leftRoot.path(percentEncoded: false),
             rightRoot: rightRoot.path(percentEncoded: false),
-            leftBookmark: BookmarkStore.bookmark(for: leftRoot),
-            rightBookmark: BookmarkStore.bookmark(for: rightRoot),
+            // Two-file comparisons have access to the files, not their folders.
+            leftBookmark: BookmarkStore.bookmark(for: accessURLs?.left ?? leftRoot),
+            rightBookmark: BookmarkStore.bookmark(for: accessURLs?.right ?? rightRoot),
             direction: draft.direction,
             items: Array(draft.items.prefix(HistoryEntry.maximumStoredItems)),
             itemCount: draft.items.count,
             hasBackup: snapshots != nil,
-            backupNote: snapshots == nil ? (backupNote ?? String(localized: "This change was too large to keep a backup.")) : backupNote
+            backupNote: snapshots == nil ? (backupNote ?? String(localized: "This change was too large to keep a backup.")) : backupNote,
+            log: draft.log.map(Self.truncatedLog)
         )
         entries.insert(entry, at: 0)
         guard let store else { return id }
         enqueue { [weak self] in
-            let stored = await store.record(entry, snapshots: snapshots, renames: renames)
+            let stored = await store.record(entry, snapshots: snapshots, renames: renames, trashed: trashed)
             let persisted = Dictionary(await store.entries().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             guard let self else { return }
             // Recording may have pruned older entries or their backups; show that, so Revert
@@ -170,14 +182,16 @@ final class SyncHistory {
         let current = data.renames.isEmpty
             ? try await fileService.capture(data.snapshots.map(\.url), limit: FileManagerService.undoSnapshotLimit)
             : nil
-        try await fileService.restore(data.snapshots)
+        // Items the change created and that were edited since go to the Trash, not away.
+        let created = Dictionary(data.after.map { (URL(fileURLWithPath: $0.key), $0.value) }, uniquingKeysWith: { first, _ in first })
+        try await fileService.restore(data.snapshots, created: created, trashed: data.trashed)
         for rename in data.renames.reversed() {
             _ = try await fileService.moveItem(from: URL(fileURLWithPath: rename.to), to: URL(fileURLWithPath: rename.from))
             await fileService.removeEmptyDirectories(rename.createdFolders.map { URL(fileURLWithPath: $0) })
         }
 
         let items = entry.items.map(Self.inverted)
-        record(
+        _ = record(
             HistoryDraft(kind: .revert, title: String(localized: "Revert “\(entry.title)”"), direction: entry.direction, items: items),
             leftRoot: URL(fileURLWithPath: entry.leftRoot),
             rightRoot: URL(fileURLWithPath: entry.rightRoot),

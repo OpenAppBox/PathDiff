@@ -116,6 +116,7 @@ struct MediaDiffView: View {
             HStack(spacing: 5) {
                 Image(systemName: side == .left ? "l.square.fill" : "r.square.fill")
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
                 Text(viewModel.sideName(side))
                     .fontWeight(.semibold)
                     .lineLimit(1)
@@ -401,6 +402,7 @@ struct ComparedValueRow: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .help(viewModel.sideName(side))
+                .accessibilityLabel(viewModel.sideName(side))
             Text(value)
                 .font(.callout)
                 .foregroundStyle(highlighted ? .primary : .secondary)
@@ -477,7 +479,9 @@ struct ChecksumSection: View {
         HStack(spacing: 8) {
             Image(systemName: side == .left ? "l.square.fill" : "r.square.fill")
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
             ProgressView(value: value)
+                .accessibilityLabel(viewModel.sideName(side))
                 .frame(minWidth: 120)
         }
         .font(.caption)
@@ -516,6 +520,7 @@ struct ChecksumSection: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .help(viewModel.sideName(side))
+                .accessibilityLabel(viewModel.sideName(side))
             Text(value)
                 .font(.caption.monospaced())
                 .lineLimit(1)
@@ -530,6 +535,7 @@ struct ChecksumSection: View {
             .buttonStyle(.borderless)
             .controlSize(.small)
             .help("Copy")
+            .accessibilityLabel("Copy")
         }
     }
 

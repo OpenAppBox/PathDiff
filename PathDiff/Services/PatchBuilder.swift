@@ -114,6 +114,10 @@ nonisolated enum PatchBuilder {
     /// Builds a patch for many files, reading them off the main actor.
     @concurrent
     static func patch(for entries: [Entry], options: DiffOptions) async throws -> String {
+        // A patch must apply to the real files, so it never hides case or blank-line changes.
+        var options = options
+        options.ignoreCase = false
+        options.ignoreBlankLines = false
         var output = ""
         for entry in entries {
             try Task.checkCancellation()

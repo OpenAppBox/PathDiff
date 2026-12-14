@@ -145,6 +145,18 @@ nonisolated enum MediaInspector {
 
     // MARK: Video and audio
 
+    /// A video's or audio file's duration in seconds and recording date, or `nil` when the
+    /// file can't be read as media (damaged, or not media at all).
+    static func timing(of url: URL) async -> (duration: Double, recorded: Date?)? {
+        let asset = AVURLAsset(url: url)
+        guard let duration = try? await asset.load(.duration), duration.isNumeric, duration.seconds > 0 else { return nil }
+        var recorded: Date?
+        if let creation = try? await asset.load(.creationDate) {
+            recorded = try? await creation.load(.dateValue)
+        }
+        return (duration.seconds, recorded)
+    }
+
     static func audiovisualFields(of url: URL) async -> [MetadataField] {
         let asset = AVURLAsset(url: url)
         var fields: [MetadataField] = []

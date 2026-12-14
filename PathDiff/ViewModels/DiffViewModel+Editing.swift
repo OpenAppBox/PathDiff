@@ -169,12 +169,14 @@ extension DiffViewModel {
 
     /// Writes the edited sides. Refuses (offering to overwrite) when a file changed on disk
     /// since it was loaded. Saving is recorded in the history and can be undone.
-    func saveEdits(overwritingExternalChanges force: Bool = false, then action: (() -> Void)? = nil) {
+    func saveEdits(overwritingExternalChanges force: Bool = false, convertingToUTF8: Bool = false, then action: (() -> Void)? = nil) {
         guard var session = editSession, !session.isSaving else { return }
         guard session.isDirty else {
             action?()
             return
         }
+        // The edits stay in the editor, unsaved, until the subscription is renewed.
+        guard requireWriteAccess() else { return }
         struct Write {
             let side: Side
             let url: URL
@@ -183,11 +185,24 @@ extension DiffViewModel {
             /// The editor's text when saving started.
             let savedText: String
         }
-        let writes = Side.allCases.compactMap { side -> Write? in
+        var writes = Side.allCases.compactMap { side -> Write? in
             guard session.isDirty(side), let url = session.url(side), let original = session.original(side), let text = session.text(side) else { return nil }
             return Write(side: side, url: url, original: original, updated: original.replacingText(text), savedText: text)
         }
         guard let first = writes.first else { return }
+        // Typed characters the file's encoding can't hold: ask before saving as UTF-8.
+        if let unencodable = writes.first(where: { !$0.updated.canBeEncoded }) {
+            guard convertingToUTF8 else {
+                confirmConversionToUTF8(name: unencodable.url.lastPathComponent, encoding: unencodable.updated.encoding) { [weak self] in
+                    self?.saveEdits(overwritingExternalChanges: force, convertingToUTF8: true, then: action)
+                }
+                return
+            }
+            writes = writes.map { write in
+                guard !write.updated.canBeEncoded else { return write }
+                return Write(side: write.side, url: write.url, original: write.original, updated: write.updated.convertedToUTF8(), savedText: write.savedText)
+            }
+        }
 
         session.isSaving = true
         editSession = session
@@ -242,6 +257,17 @@ extension DiffViewModel {
             }
             return snapshots
         }
+    }
+
+    /// Asks whether to save a file as UTF-8 because its encoding can't hold the new text.
+    func confirmConversionToUTF8(name: String, encoding: String.Encoding, then convert: @escaping () -> Void) {
+        pendingConfirmation = PendingConfirmation(
+            title: String(localized: "Save “\(name)” as UTF-8?"),
+            message: String(localized: "Some characters can’t be written in the file’s encoding (\(encoding.shortName)). Save the file as UTF-8 instead? Apps that expect \(encoding.shortName) may then show it incorrectly. You can undo this."),
+            confirmTitle: String(localized: "Save as UTF-8"),
+            isDestructive: false,
+            action: convert
+        )
     }
 
     private func handleSaveError(_ error: Error, then action: (() -> Void)?) {

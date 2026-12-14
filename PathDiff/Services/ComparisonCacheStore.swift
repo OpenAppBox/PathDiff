@@ -41,8 +41,11 @@ nonisolated struct ComparisonCacheStore: Sendable {
             "ws=\(options.ignoreWhitespace)",
             "le=\(options.ignoreLineEndings)",
         ]
-        // Contents comparisons keep the identity older versions used, so their caches stay valid.
+        // Options added later are part of the identity only when on, so caches made by
+        // older versions (with them off) stay valid.
         if options.comparisonMethod != .contents { identity.append("cm=\(options.comparisonMethod.rawValue)") }
+        if options.ignoreCase { identity.append("ic=true") }
+        if options.ignoreBlankLines { identity.append("bl=true") }
         let name = SHA256.hash(data: Data(identity.joined(separator: "\n").utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         return directory.appending(path: name + ".pdcache")
     }
@@ -76,8 +79,13 @@ nonisolated struct ComparisonCacheStore: Sendable {
         for method in ComparisonMethod.allCases {
             for whitespace in [false, true] {
                 for lineEndings in [false, true] {
-                    let options = DiffOptions(ignoreWhitespace: whitespace, ignoreLineEndings: lineEndings, comparisonMethod: method)
-                    try? FileManager.default.removeItem(at: fileURL(leftRoot: leftRoot, rightRoot: rightRoot, options: options))
+                    for ignoreCase in [false, true] {
+                        for blankLines in [false, true] {
+                            let options = DiffOptions(ignoreWhitespace: whitespace, ignoreLineEndings: lineEndings, comparisonMethod: method,
+                                                      ignoreCase: ignoreCase, ignoreBlankLines: blankLines)
+                            try? FileManager.default.removeItem(at: fileURL(leftRoot: leftRoot, rightRoot: rightRoot, options: options))
+                        }
+                    }
                 }
             }
         }

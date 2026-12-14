@@ -60,11 +60,13 @@ struct BatchSyncTests {
         let plan = BatchSyncPlanner.plan(scope: nil, tree: nodes, moves: moves, options: options, leftRoot: fixture.left, rightRoot: fixture.right)
 
         let renames = plan.operations(of: .rename)
-        #expect(Set(renames.map(\.path)) == ["lib/renamed", "a/Widget.swift"])
+        #expect(Set(renames.map(\.path)) == ["lib/renamed"])
         #expect(renames.first { $0.path == "lib/renamed" }?.previousPath == "lib/original")
-        let copies = plan.operations(of: .copy).map(\.path)
-        #expect(Set(copies) == ["modified.txt", "missing", "a/Widget.swift"], "the edited moved file also gets its new contents")
-        #expect(Set(plan.operations(of: .trash).map(\.path)) == ["extra", "extra.log.txt", "b"], "b/ is empty once Widget.swift is renamed out")
+        let copies = plan.operations(of: .copy)
+        #expect(Set(copies.map(\.path)) == ["modified.txt", "missing", "a/Widget.swift"], "the edited moved file is copied to its new place")
+        #expect(copies.first { $0.path == "a/Widget.swift" }?.overwrites == false)
+        #expect(Set(plan.operations(of: .trash).map(\.path)) == ["extra", "extra.log.txt", "b", "b/Widget.swift"],
+                "the old version of the edited moved file goes to the Trash instead of being overwritten")
         #expect(contents(of: fixture.right) == before, "planning is a dry run")
 
         let text = BatchSyncPlanner.describe(plan, excluding: [], options: options, leftName: "main", rightName: "other")
@@ -163,7 +165,8 @@ struct BatchSyncTests {
         #expect(copies["Photos/edited-on-a.jpg"] == .right)
         #expect(copies["Photos/edited-on-b.jpg"] == .left)
         #expect(copies["Photos/conflict.jpg"] == nil)
-        #expect(plan.skipped.map(\.path) == ["Photos/conflict.jpg"], "edits made about the same time need a decision")
+        #expect(plan.conflicts.map(\.path) == ["Photos/conflict.jpg"], "edits made about the same time need a decision")
+        #expect(plan.skipped.isEmpty)
         #expect(copies.keys.allSatisfy { !$0.contains("Album") }, "moved items stay where they are")
 
         let text = BatchSyncPlanner.describe(plan, excluding: [], options: options, leftName: "A", rightName: "B")
@@ -221,7 +224,7 @@ struct BatchSyncTests {
         viewModel.updateBatchSync { $0.options.mode = .merge }
         undoManager.beginUndoGrouping()
         viewModel.runBatchSync()
-        try await waitUntil("merge") { viewModel.batchSync == nil && !viewModel.isPerformingFileOperation }
+        try await waitUntil("merge") { viewModel.batchSync?.result != nil && !viewModel.isPerformingFileOperation }
         undoManager.endUndoGrouping()
 
         let entry = try #require(history.entries.first)
@@ -254,7 +257,7 @@ struct BatchSyncTests {
         #expect(viewModel.batchSync?.scopeIDs == nil)
         undoManager.beginUndoGrouping()
         viewModel.runBatchSync()
-        try await waitUntil("sync") { viewModel.batchSync == nil && !viewModel.isPerformingFileOperation }
+        try await waitUntil("sync") { viewModel.batchSync?.result != nil && !viewModel.isPerformingFileOperation }
         undoManager.endUndoGrouping()
         try await waitUntil("refresh") { viewModel.summary.differences == 0 }
 

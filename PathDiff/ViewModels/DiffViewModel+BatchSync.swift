@@ -19,21 +19,100 @@ extension DiffViewModel {
 
     /// Opens the Sync sheet for the selection (or everything when nothing is selected).
     func beginBatchSync(ids: Set<String>? = nil) {
-        guard hasScanned, !isPerformingFileOperation else { return }
+        // Two files are copied with the change buttons; the sync planner works on folders.
+        guard hasScanned, !isFileComparison, !isPerformingFileOperation, requireWriteAccess() else { return }
         let selection = ids ?? selectedIDs
         var session = BatchSyncSession(scopeIDs: selection.isEmpty ? nil : selection, selectionIDs: selection)
-        session.plan = makeBatchPlan(for: session)
+        if let overrides {
+            session.options = overrides.applied(to: session.options)
+        }
         batchSync = session
+        scheduleBatchPlan()
     }
 
-    /// Changes options or scope and re-plans (the dry run updates immediately).
+    /// Changes options or scope and re-plans. The user's ticks and unticks are kept.
     func updateBatchSync(_ change: (inout BatchSyncSession) -> Void) {
-        guard var session = batchSync, !session.isRunning else { return }
+        guard var session = batchSync, !session.isRunning, session.result == nil else { return }
+        let before = session.options
+        let scope = session.scopeIDs
         change(&session)
-        session.plan = makeBatchPlan(for: session)
-        session.excluded = []
         session.errorMessage = nil
         batchSync = session
+        // Verifying changes how the sync runs, not what it does.
+        var comparable = session.options
+        comparable.verifyCopies = before.verifyCopies
+        if comparable != before || session.scopeIDs != scope { scheduleBatchPlan() }
+    }
+
+    /// Makes a new dry run off the main thread. Requests in quick succession (file-system
+    /// changes while the sheet is open) are merged with `delay`.
+    func scheduleBatchPlan(after delay: Duration = .zero) {
+        guard var session = batchSync, !session.isRunning, session.result == nil,
+              let leftRoot = leftFolderURL, let rightRoot = rightFolderURL
+        else { return }
+        batchPlanTask?.cancel()
+        session.isPlanning = true
+        batchSync = session
+        let tree = rootNodes
+        let moves = effectiveDetectsMoves ? moves : MoveMap()
+        let options = session.options
+        let scopeIDs = session.scopeIDs
+        let unreadable = Set(scanIssues.map(\.path))
+        let service = fileService
+        batchPlanTask = Task { [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+            }
+            let (plan, volumes) = await Self.makeBatchPlan(
+                tree: tree, moves: moves, options: options, scopeIDs: scopeIDs,
+                leftRoot: leftRoot, rightRoot: rightRoot, unreadable: unreadable, service: service
+            )
+            guard !Task.isCancelled, let self, var session = self.batchSync, !session.isRunning, session.result == nil else { return }
+            // The user's choices on the plan shown so far carry over to the new one.
+            let overrides = session.plan.overrides(excluded: session.excluded, options: session.plannedOptions)
+            session.plan = plan
+            session.plannedOptions = options
+            session.excluded = plan.exclusions(keeping: overrides, options: options)
+            session.volumes = volumes
+            session.isPlanning = false
+            self.batchSync = session
+        }
+    }
+
+    /// Waits until the dry run on screen is up to date.
+    func batchPlanIsReady() async {
+        while batchSync?.isPlanning == true {
+            await batchPlanTask?.value
+            if batchSync?.isPlanning == true { await Task.yield() }
+        }
+    }
+
+    @concurrent
+    private static func makeBatchPlan(
+        tree: [DiffNode],
+        moves: MoveMap,
+        options: BatchSyncOptions,
+        scopeIDs: Set<String>?,
+        leftRoot: URL,
+        rightRoot: URL,
+        unreadable: Set<String>,
+        service: FileManagerService
+    ) async -> (BatchSyncPlan, BatchSyncVolumes) {
+        var volumes = BatchSyncVolumes()
+        for side in Side.allCases {
+            let root = side == .left ? leftRoot : rightRoot
+            if !FileManagerService.volumeHasTrash(root) { volumes.sidesWithoutTrash.insert(side) }
+            volumes.availableBytes[side] = FileManagerService.availableCapacity(root)
+            volumes.backupsAreClones[side] = service.clonesBackups(of: root)
+        }
+        volumes.copiesAreClones = FileManagerService.copiesAreClones(between: leftRoot, and: rightRoot)
+        let scope = scopeIDs.map { ids in ids.sorted().compactMap { DiffTree.node(at: $0, in: tree) } }
+        let plan = BatchSyncPlanner.plan(
+            scope: scope, tree: tree, moves: moves, options: options,
+            leftRoot: leftRoot, rightRoot: rightRoot, unreadable: unreadable, sidesWithoutTrash: volumes.sidesWithoutTrash
+        )
+        return (plan, volumes)
     }
 
     func setBatchOperation(_ id: Int, included: Bool) {
@@ -55,11 +134,30 @@ extension DiffViewModel {
         }
     }
 
-    /// Closes the sheet, or stops a running sync after the current operation.
+    /// Settles a merge conflict: the chosen side's copy replaces the other, or (`nil`) the
+    /// file is left alone.
+    func resolveConflict(_ path: String, keeping side: Side?) {
+        updateBatchSync { $0.options.conflictResolutions[path] = side }
+    }
+
+    /// Hides the sheet and shows a conflict's diff in the window; `returnToBatchSync` brings
+    /// the sheet back.
+    func reviewConflict(_ path: String) {
+        guard batchSync != nil, DiffTree.node(at: path, in: rootNodes) != nil else { return }
+        batchSync?.isReviewingConflict = true
+        select(nodeID: path)
+    }
+
+    func returnToBatchSync() {
+        batchSync?.isReviewingConflict = false
+    }
+
+    /// Closes the sheet, or stops a running sync (also inside a large file).
     func cancelBatchSync() {
         if batchSync?.isRunning == true {
             batchSyncTask?.cancel()
         } else {
+            batchPlanTask?.cancel()
             batchSync = nil
         }
     }
@@ -69,89 +167,212 @@ extension DiffViewModel {
         let text = BatchSyncPlanner.describe(
             session.plan,
             excluding: session.excluded,
-            options: session.options,
+            options: session.plannedOptions,
             leftName: sideName(.left),
             rightName: sideName(.right)
         )
         FinderActions.copyToPasteboard(text)
     }
 
-    /// Content that a sync would overwrite or trash, compared with the undo limit.
+    /// Content that a sync would overwrite or delete permanently, compared with the undo
+    /// limit. Trashed items come back from the Trash, and backups on APFS are clones, so
+    /// neither counts.
     func batchSyncIsUndoable(_ session: BatchSyncSession) -> Bool {
         var bytes: Int64 = 0
+        var deletedItems = 0
         for operation in session.plan.operations where !session.excluded.contains(operation.id) {
             switch operation.kind {
-            case .trash: bytes += operation.bytes
             case .copy where operation.overwrites:
-                if let node = DiffTree.node(at: operation.path, in: rootNodes) {
-                    bytes += node.metadata(on: operation.destination)?.size ?? 0
-                }
-            default: break
+                if session.volumes.backupsAreClones[operation.destination] == true { continue }
+                bytes += operation.replacedBytes
+            case .trash where operation.deletesPermanently:
+                deletedItems += max(1, operation.fileCount)
+                if session.volumes.backupsAreClones[operation.destination] == true { continue }
+                bytes += operation.bytes
+            default:
+                continue
             }
         }
-        return bytes <= FileManagerService.undoSnapshotLimit
+        return bytes <= FileManagerService.undoSnapshotLimit && deletedItems <= FileManagerService.trashBackupItemLimit
     }
 
-    func makeBatchPlan(for session: BatchSyncSession) -> BatchSyncPlan {
-        guard let leftRoot = leftFolderURL, let rightRoot = rightFolderURL else { return BatchSyncPlan() }
-        let scope = session.scopeIDs.map { ids in ids.sorted().compactMap { DiffTree.node(at: $0, in: rootNodes) } }
-        return BatchSyncPlanner.plan(
-            scope: scope,
-            tree: rootNodes,
-            moves: settings.detectsMoves ? moves : MoveMap(),
-            options: session.options,
-            leftRoot: leftRoot,
-            rightRoot: rightRoot,
-            unreadable: Set(scanIssues.map(\.path))
-        )
+    /// The side the included copies wouldn't fit on, with what they need and what is free.
+    func batchSyncSpaceShortfall(_ session: BatchSyncSession) -> (side: Side, needed: Int64, available: Int64)? {
+        guard !session.volumes.copiesAreClones else { return nil }
+        for (side, needed) in session.plan.addedBytes(excluding: session.excluded).sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            if let available = session.volumes.availableBytes[side], needed > available {
+                return (side, needed, available)
+            }
+        }
+        return nil
+    }
+
+    /// Whether the included operations delete anything permanently (a drive without a Trash).
+    func batchSyncDeletesPermanently(_ session: BatchSyncSession) -> Bool {
+        session.plan.operations.contains { $0.deletesPermanently && !session.excluded.contains($0.id) }
+    }
+
+    /// Why Sync can't run right now, if it can't.
+    func batchSyncBlocker(_ session: BatchSyncSession) -> String? {
+        if let shortfall = batchSyncSpaceShortfall(session) {
+            return String(localized: "Not enough space on “\(sideName(shortfall.side))”: the sync needs \(DisplayFormat.byteCount(shortfall.needed)) and \(DisplayFormat.byteCount(shortfall.available)) is available. Free up space or untick some items.")
+        }
+        if batchSyncDeletesPermanently(session) && !session.confirmsPermanentDeletion {
+            return String(localized: "Confirm that items can be deleted permanently, or untick them.")
+        }
+        return nil
+    }
+
+    func exportBatchSyncLog() async {
+        guard let log = batchSync?.result?.log else { return }
+        let panel = NSSavePanel()
+        panel.title = String(localized: "Export Log")
+        panel.nameFieldStringValue = "\(sideName(.left)) – \(sideName(.right)) sync log.txt".replacingOccurrences(of: "/", with: "-")
+        panel.allowedContentTypes = [.plainText]
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.keyWindow {
+            response = await panel.beginSheetModal(for: window)
+        } else {
+            response = panel.runModal()
+        }
+        guard response == .OK, let url = panel.url else { return }
+        do {
+            try await fileService.writeText(log, to: url)
+        } catch {
+            alert = AlertMessage(title: String(localized: "Couldn’t Export Log"), message: error.localizedDescription)
+        }
     }
 
     // MARK: - Running
 
     func runBatchSync() {
-        guard var session = batchSync, !session.isRunning, !isPerformingFileOperation else { return }
+        guard let session = batchSync, !session.isRunning, session.result == nil, !isPerformingFileOperation else { return }
+        guard writeAccess() else {
+            // The subscription ended while the sheet was open: the offer replaces the sheet.
+            batchSync = nil
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                self?.isShowingSubscriptionOffer = true
+            }
+            return
+        }
+        if session.isPlanning {
+            // The button waits for the dry run; this covers callers that don't. Access was
+            // checked at the request.
+            Task { [weak self] in
+                await self?.batchPlanIsReady()
+                self?.startPlannedBatchSync()
+            }
+            return
+        }
+        startPlannedBatchSync()
+    }
+
+    private func startPlannedBatchSync() {
+        guard let session = batchSync, !session.isRunning, !session.isPlanning, session.result == nil, !isPerformingFileOperation else { return }
+        guard batchSyncBlocker(session) == nil else {
+            NSSound.beep()
+            return
+        }
+        startBatchSync(session)
+    }
+
+    private func startBatchSync(_ initial: BatchSyncSession) {
+        var session = initial
         let plan = session.plan
         let excluded = session.excluded
+        let options = session.plannedOptions
         let included = plan.operations.filter { !excluded.contains($0.id) }
         guard !included.isEmpty else { return }
         session.isRunning = true
         session.errorMessage = nil
-        session.progress = BatchSyncProgress(total: included.count)
+        session.progress = BatchSyncProgress(total: included.count, totalBytes: included.filter { $0.kind == .copy }.reduce(0) { $0 + $1.bytes })
         batchSync = session
+        let activity = LongOperations.shared.begin(.sync, model: self)
 
         let paths = Self.affectedPaths(of: included)
         let service = fileService
+        let verify = session.options.verifyCopies
         let report: @Sendable (BatchSyncProgress) -> Void = { [weak self] progress in
-            Task { @MainActor [weak self] in self?.batchSync?.progress = progress }
+            Task { @MainActor [weak self] in
+                guard let self, self.batchSync?.isRunning == true else { return }
+                self.batchSync?.progress = progress
+                LongOperations.shared.update(activity, fraction: progress.fraction)
+            }
         }
         // Part of the file-operation queue, so an undo chosen meanwhile waits for the sync.
         let previous = fileOperationTail
         pendingFileOperations += 1
         isPerformingFileOperation = true
-        batchSyncTask = Task { [weak self] in
+        // The task keeps the window's model alive until the sync ends, so it is always recorded
+        // in the history and made undoable, even if the window closes meanwhile.
+        batchSyncTask = Task { [self] in
             await previous?.value
-            let (record, error) = await service.execute(plan, excluding: excluded, progress: report)
-            guard let self else { return }
+            var (record, _) = await service.execute(plan, excluding: excluded, verify: verify, progress: report)
+            record.endDate = max(record.endDate, record.startDate)
             self.pendingFileOperations -= 1
             self.isPerformingFileOperation = self.pendingFileOperations > 0
+            let log = BatchSyncLog.text(
+                record: record, plan: plan, excluded: excluded, options: options,
+                leftName: self.sideName(.left), rightName: self.sideName(.right)
+            )
             if record.changedAnything {
-                let historyID = self.recordBatchHistory(record, operations: included, options: session.options)
-                self.registerBatchUndo(record: record, plan: plan, excluded: excluded, paths: paths, historyID: historyID)
+                let historyID = self.recordBatchHistory(record, operations: included, options: options, log: log)
+                self.registerBatchUndo(record: record, plan: plan, excluded: excluded, verify: verify, paths: paths, historyID: historyID)
             }
-            if let error, !(error is CancellationError) {
-                self.logger.error("Sync failed: \(error.localizedDescription, privacy: .public)")
+            let unresolved = plan.conflicts.filter { $0.resolution == nil }.count
+            let result = BatchSyncResult(
+                completed: record.completedOperations,
+                total: included.count,
+                failures: record.failures,
+                held: record.held,
+                skipped: record.held.count + excluded.count + plan.skipped.count + unresolved,
+                stopReason: record.stopReason,
+                wasCancelled: record.wasCancelled,
+                copiedBytes: record.copiedBytes,
+                duration: record.endDate.timeIntervalSince(record.startDate),
+                log: log,
+                canUndo: record.changedAnything && record.snapshots != nil
+            )
+            if !record.failures.isEmpty {
+                self.logger.error("Sync finished with \(record.failures.count) failures")
+            }
+            if self.batchSync != nil {
                 self.batchSync?.isRunning = false
-                self.batchSync?.errorMessage = String(localized: "Stopped after \(record.completedOperations) of \(included.count) operations: \(error.localizedDescription)")
-            } else {
-                self.batchSync = nil
+                self.batchSync?.progress = nil
+                self.batchSync?.result = result
             }
+            LongOperations.shared.end(activity, title: Self.notificationTitle(for: result, sync: options.mode == .merge ? String(localized: "Merge") : String(localized: "Sync")), body: self.windowName)
             self.refreshAfterBatch(paths)
         }
         fileOperationTail = batchSyncTask
     }
 
+    /// Closes the sheet after a sync finished.
+    func closeBatchSync() {
+        guard batchSync?.isRunning != true else { return }
+        batchPlanTask?.cancel()
+        batchSync = nil
+    }
+
+    /// The notification's title for a finished sync.
+    private static func notificationTitle(for result: BatchSyncResult, sync: String) -> String {
+        if result.stopReason != nil || result.wasCancelled {
+            return String(localized: "\(sync) stopped after \(result.completed) of \(result.total) items", comment: "Notification. The first argument is “Sync” or “Merge”.")
+        }
+        if !result.failures.isEmpty {
+            return String(localized: "\(sync) finished with \(result.failures.count) problems", comment: "Notification. The first argument is “Sync” or “Merge”.")
+        }
+        return String(localized: "\(sync) finished", comment: "Notification. The argument is “Sync” or “Merge”.")
+    }
+
+    /// "Left ↔ Right", for notifications.
+    var windowName: String {
+        "\(sideName(.left)) ↔ \(sideName(.right))"
+    }
+
     /// One history entry for the whole sync.
-    private func recordBatchHistory(_ record: BatchSyncRecord, operations: [SyncOperation], options: BatchSyncOptions) -> UUID? {
+    private func recordBatchHistory(_ record: BatchSyncRecord, operations: [SyncOperation], options: BatchSyncOptions, log: String) -> UUID? {
         guard let left = leftFolderURL, let right = rightFolderURL else { return nil }
         let items = operations.map { operation -> HistoryItem in
             let action: HistoryItem.Action = switch operation.kind {
@@ -165,17 +386,20 @@ extension DiffViewModel {
         case .oneWay: String(localized: "Sync \(sideName(options.direction.source)) → \(sideName(options.direction.destination))")
         case .merge: String(localized: "Merge \(sideName(.left)) ⇄ \(sideName(.right))")
         }
-        if record.completedOperations < operations.count {
+        if record.endedEarly {
             title = String(localized: "\(title) (stopped after \(record.completedOperations) of \(operations.count))")
+        } else if !record.failures.isEmpty {
+            title = String(localized: "\(title) (\(record.failures.count) problems)", comment: "History entry title for a sync in which some files failed. The first argument is the sync's title.")
         }
         return history.record(
-            HistoryDraft(kind: .sync, title: title, direction: options.mode == .oneWay ? options.direction : nil, items: items),
+            HistoryDraft(kind: .sync, title: title, direction: options.mode == .oneWay ? options.direction : nil, items: items, log: log),
             leftRoot: left,
             rightRoot: right,
             snapshots: record.snapshots,
             renames: record.renames.map {
                 HistoryRename(from: $0.from.path(percentEncoded: false), to: $0.to.path(percentEncoded: false), createdFolders: $0.createdFolders.map { $0.path(percentEncoded: false) })
-            }
+            },
+            trashed: record.trashed
         )
     }
 
@@ -197,18 +421,18 @@ extension DiffViewModel {
         }
     }
 
-    private func registerBatchUndo(record: BatchSyncRecord, plan: BatchSyncPlan, excluded: Set<Int>, paths: Set<String>, historyID: UUID?) {
+    private func registerBatchUndo(record: BatchSyncRecord, plan: BatchSyncPlan, excluded: Set<Int>, verify: Bool, paths: Set<String>, historyID: UUID?) {
         guard let undoManager, record.snapshots != nil else { return }
         undoManager.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated {
-                target.revertBatch(record, plan: plan, excluded: excluded, paths: paths, historyID: historyID)
+                target.revertBatch(record, plan: plan, excluded: excluded, verify: verify, paths: paths, historyID: historyID)
             }
         }
         undoManager.setActionName(String(localized: "undo.sync", defaultValue: "Sync", comment: "Undo action name, shown after “Undo”: use a noun where the language prefers one"))
     }
 
     /// Undo. Registers the redo (running the same plan again) synchronously.
-    private func revertBatch(_ record: BatchSyncRecord, plan: BatchSyncPlan, excluded: Set<Int>, paths: Set<String>, historyID: UUID?) {
+    private func revertBatch(_ record: BatchSyncRecord, plan: BatchSyncPlan, excluded: Set<Int>, verify: Bool, paths: Set<String>, historyID: UUID?) {
         guard let undoManager else { return }
         guard !history.wasReverted(historyID) else {
             NSSound.beep()
@@ -216,7 +440,7 @@ extension DiffViewModel {
         }
         undoManager.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated {
-                target.redoBatch(plan: plan, excluded: excluded, paths: paths, historyID: historyID)
+                target.redoBatch(plan: plan, excluded: excluded, verify: verify, paths: paths, historyID: historyID)
             }
         }
         undoManager.setActionName(String(localized: "undo.sync", defaultValue: "Sync", comment: "Undo action name, shown after “Undo”: use a noun where the language prefers one"))
@@ -233,7 +457,7 @@ extension DiffViewModel {
     }
 
     /// Redo. Registers the next undo synchronously; its record arrives when the run ends.
-    private func redoBatch(plan: BatchSyncPlan, excluded: Set<Int>, paths: Set<String>, historyID: UUID?) {
+    private func redoBatch(plan: BatchSyncPlan, excluded: Set<Int>, verify: Bool, paths: Set<String>, historyID: UUID?) {
         guard let undoManager else { return }
         let box = BatchRecordBox()
         undoManager.registerUndo(withTarget: self) { target in
@@ -243,17 +467,20 @@ extension DiffViewModel {
                     NSSound.beep()
                     return
                 }
-                target.revertBatch(record, plan: plan, excluded: excluded, paths: paths, historyID: historyID)
+                target.revertBatch(record, plan: plan, excluded: excluded, verify: verify, paths: paths, historyID: historyID)
             }
         }
         undoManager.setActionName(String(localized: "undo.sync", defaultValue: "Sync", comment: "Undo action name, shown after “Undo”: use a noun where the language prefers one"))
         let service = fileService
         enqueueFileOperation { [self] in
-            let (record, error) = await service.execute(plan, excluding: excluded) { _ in }
+            let (record, _) = await service.execute(plan, excluding: excluded, verify: verify) { _ in }
             box.record = record
-            if error == nil, let historyID { history.setState(historyID, .applied) }
-            if let error {
-                alert = AlertMessage(title: String(localized: "Couldn’t Redo Sync"), message: error.localizedDescription)
+            if let historyID { history.setState(historyID, .applied) }
+            if let failure = record.failures.first {
+                let message = record.failures.count == 1
+                    ? "\(failure.path): \(failure.message)"
+                    : String(localized: "\(record.failures.count) items couldn’t be synced. The first: \(failure.path): \(failure.message)")
+                alert = AlertMessage(title: String(localized: "Couldn’t Redo Sync"), message: message)
             }
             refreshAfterBatch(paths)
         }

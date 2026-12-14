@@ -76,11 +76,49 @@ struct BatchSyncSession {
     /// The sidebar selection when the sheet was opened.
     let selectionIDs: Set<String>
     var plan = BatchSyncPlan()
-    /// Operations the user unticked.
+    /// The options `plan` was made with (`options` may already be newer while planning).
+    var plannedOptions = BatchSyncOptions()
+    /// Operations left unticked: the user's choices, plus newer destination files.
     var excluded: Set<Int> = []
+    /// A new dry run is being made; the one shown may be out of date.
+    var isPlanning = false
+    /// Facts about the folders' volumes, read while planning.
+    var volumes = BatchSyncVolumes()
+    /// The user confirmed deleting items on a drive without a Trash.
+    var confirmsPermanentDeletion = false
     var progress: BatchSyncProgress?
     var isRunning = false
     var errorMessage: String?
+    /// What the finished sync did; the sheet shows it until closed.
+    var result: BatchSyncResult?
+    /// The sheet is hidden while the user looks at a conflict's diff.
+    var isReviewingConflict = false
+}
+
+/// What the Sync sheet needs to know about the two folders' volumes.
+nonisolated struct BatchSyncVolumes: Sendable, Equatable {
+    var sidesWithoutTrash: Set<Side> = []
+    var availableBytes: [Side: Int64] = [:]
+    /// Undo backups of files on this side are clones, which cost nothing.
+    var backupsAreClones: [Side: Bool] = [:]
+    /// Copies between the folders are clones (same APFS volume): they take no space.
+    var copiesAreClones = false
+}
+
+/// A finished sync, as the sheet's summary shows it.
+struct BatchSyncResult {
+    var completed: Int
+    var total: Int
+    var failures: [SyncFailure]
+    var held: [SyncFailure]
+    var skipped: Int
+    var stopReason: String?
+    /// The user clicked Stop.
+    var wasCancelled: Bool
+    var copiedBytes: Int64
+    var duration: TimeInterval
+    var log: String
+    var canUndo: Bool
 }
 
 struct DiffScrollRequest: Equatable {
@@ -127,6 +165,16 @@ final class DiffViewModel {
 
     private(set) var leftFolderURL: URL?
     private(set) var rightFolderURL: URL?
+    /// Folders or two files. For two files, the folder URLs are their parent folders (for
+    /// names and history; the sandbox gives access to the files only).
+    private(set) var comparisonKind = ComparisonKind.folders
+    private(set) var leftFileURL: URL?
+    private(set) var rightFileURL: URL?
+    var isFileComparison: Bool { comparisonKind == .files }
+    /// The saved comparison this window opened, whose settings it uses.
+    private(set) var activeSavedID: UUID?
+    /// The Save Comparison sheet.
+    var savedComparisonDraft: RecentComparison?
 
     // MARK: Tree and changes
 
@@ -156,6 +204,18 @@ final class DiffViewModel {
     var typeFilter: FileCategory? {
         didSet { if typeFilter != oldValue { rebuildSidebar() } }
     }
+    /// Lists only files over a size or modified in a period.
+    var attributeFilter = AttributeFilter() {
+        didSet { if attributeFilter != oldValue { rebuildSidebar() } }
+    }
+    /// How rows are ordered inside each section of the Changes list.
+    var changeSort: ChangeSort = AppSettings.shared.changeSort {
+        didSet {
+            guard changeSort != oldValue else { return }
+            settings.changeSort = changeSort
+            changeSections = makeChangeSections(applyingFilters: true)
+        }
+    }
     var sidebarMode: SidebarMode {
         didSet { settings.sidebarMode = sidebarMode }
     }
@@ -175,6 +235,19 @@ final class DiffViewModel {
     var displayItems: [DiffDisplayItem] = []
     var currentHunkIndex: Int?
     var diffScrollRequest: DiffScrollRequest?
+    /// Find in the diff (⌘F).
+    var find = DiffFindState() {
+        didSet {
+            guard find.matches != oldValue.matches else { return }
+            findMatchesByRow = Dictionary(grouping: find.matches, by: \.row)
+        }
+    }
+    @ObservationIgnored var findMatchesByRow: [Int: [DiffFindMatch]] = [:]
+    @ObservationIgnored var findTask: Task<Void, Never>?
+    /// Bumped to move the keyboard focus to the find field.
+    var findFocusRequest = 0
+    /// Lines selected by clicking line numbers, for copying.
+    var lineSelection: DiffLineSelection?
     var sidebarScrollRequest: SidebarScrollRequest?
 
     // MARK: Activity
@@ -184,17 +257,32 @@ final class DiffViewModel {
     private(set) var scanProgress = ScanProgress()
     private(set) var lastScanDuration: Duration?
     private(set) var isDetectingMoves = false
+    /// A compared folder is on a network volume, where live updates miss changes made by
+    /// other computers (FSEvents only sees this Mac's own changes there).
+    private(set) var hasNetworkFolder = false
+    /// Counts move detections, so only the latest one clears `isDetectingMoves`.
+    @ObservationIgnored private var moveDetectionRun = 0
+    /// Files move detection still has to read, while it reads them.
+    private(set) var moveDetectionProgress: MoveDetectionProgress?
     /// Folders and files that couldn't be read during the last scan and later refreshes.
     private(set) var scanIssues: [ScanIssue] = []
     var isPerformingFileOperation = false
     var alert: AlertMessage?
     var pendingConfirmation: PendingConfirmation?
+    /// The subscription offer, shown when a write is refused because the subscription ended.
+    var isShowingSubscriptionOffer = false
     /// The Sync sheet, when open.
     var batchSync: BatchSyncSession?
+    /// The Export Changed Files sheet.
+    var exportSession: ExportSession?
+    /// The choices of the last export, offered again next time.
+    @ObservationIgnored var lastExportOptions = ExportOptions()
     /// For image files that are also text (SVG): show the visual comparison.
     var showsImageComparison = true
     /// The file being edited in place, when editing.
     var editSession: EditSession?
+    /// Text encodings chosen in View → Text Encoding, by path, for this window's session.
+    var encodingOverrides: [String: String.Encoding] = [:]
     /// Asks what to do with unsaved edits before leaving them.
     var editGuard: EditGuard?
 
@@ -207,6 +295,11 @@ final class DiffViewModel {
     // MARK: Non-observed state
 
     @ObservationIgnored weak var undoManager: UndoManager?
+    /// Whether this window may change files. When the subscription ends, an open window keeps
+    /// its comparison and any unsaved edits, but copying, syncing, saving, moving and trashing
+    /// show the subscription offer instead. Undo stays available: it only puts back what
+    /// PathDiff changed.
+    @ObservationIgnored var writeAccess: () -> Bool = { SubscriptionStore.shared.access != .notSubscribed }
     @ObservationIgnored let settings: AppSettings
     @ObservationIgnored let scanner: FolderScanner
     @ObservationIgnored let history: SyncHistory
@@ -222,6 +315,14 @@ final class DiffViewModel {
     @ObservationIgnored var diffTask: Task<Void, Never>?
     @ObservationIgnored var sidebarTask: Task<Void, Never>?
     @ObservationIgnored var batchSyncTask: Task<Void, Never>?
+    /// Makes the Sync sheet's dry run off the main thread; a newer request cancels it.
+    @ObservationIgnored var batchPlanTask: Task<Void, Never>?
+    /// The running scan, for the Dock and the finished notification.
+    @ObservationIgnored private var scanActivity: LongOperations.Activity?
+    /// Identifies this window's model in notifications.
+    @ObservationIgnored let instanceID = UUID()
+    /// The window showing this comparison, to bring it to the front from a notification.
+    @ObservationIgnored weak var window: NSWindow?
     @ObservationIgnored var editAnalysisTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRefreshPaths: Set<String> = []
     @ObservationIgnored private var scanGeneration = 0
@@ -247,6 +348,16 @@ final class DiffViewModel {
 
     /// Every open window's model, for work that must finish before the app quits.
     private static let allViewModels = NSHashTable<DiffViewModel>.weakObjects()
+
+    /// A window with nothing compared yet, preferring the key window, to open a request in.
+    static func emptyWindowModel() -> DiffViewModel? {
+        let empty = allViewModels.allObjects.filter { !$0.hasBothFolders && !$0.isScanning && $0.canChangeFolders && $0.window != nil }
+        return empty.first { $0.window?.isKeyWindow == true } ?? empty.first
+    }
+
+    static func model(withInstanceID id: UUID) -> DiffViewModel? {
+        allViewModels.allObjects.first { $0.instanceID == id }
+    }
 
     /// Lets running file writes finish (a running sync is stopped between operations), so
     /// their undo and history backups are complete before the app quits.
@@ -298,6 +409,15 @@ final class DiffViewModel {
 
     var hasBothFolders: Bool { leftFolderURL != nil && rightFolderURL != nil }
 
+    /// Whether a write may start; shows the subscription offer when it may not.
+    func requireWriteAccess() -> Bool {
+        guard writeAccess() else {
+            isShowingSubscriptionOffer = true
+            return false
+        }
+        return true
+    }
+
     /// Folders can't change while files are being written (the write would lose its sandbox
     /// access and be recorded against the wrong folders) or while the Sync sheet holds a
     /// plan for the current ones.
@@ -307,8 +427,19 @@ final class DiffViewModel {
         side == .left ? leftFolderURL : rightFolderURL
     }
 
+    func fileURL(for side: Side) -> URL? {
+        side == .left ? leftFileURL : rightFileURL
+    }
+
     /// A short name for a side: the folder name, with its parent when both are named alike.
     func sideName(_ side: Side) -> String {
+        if isFileComparison, let url = fileURL(for: side) {
+            let name = url.lastPathComponent
+            if let other = fileURL(for: side.opposite), other.lastPathComponent == name {
+                return url.deletingLastPathComponent().lastPathComponent + "/" + name
+            }
+            return name
+        }
         guard let url = folderURL(for: side) else { return side.title }
         let name = url.lastPathComponent
         if let other = folderURL(for: side.opposite), other.lastPathComponent == name {
@@ -346,6 +477,19 @@ final class DiffViewModel {
             requestLeavingEdits { [weak self] in self?.setFolder(url, for: side) }
             return
         }
+        if isFileComparison {
+            // Back to comparing folders: the other side held a file's parent folder, which
+            // the sandbox gives no access to.
+            leaveFileComparison()
+            switch side.opposite {
+            case .left:
+                leftFolderURL = nil
+                leftAccess = nil
+            case .right:
+                rightFolderURL = nil
+                rightAccess = nil
+            }
+        }
         if let other = folderURL(for: side.opposite),
            other.standardizedFileURL.path(percentEncoded: false) == url.standardizedFileURL.path(percentEncoded: false) {
             let name = url.lastPathComponent
@@ -357,6 +501,7 @@ final class DiffViewModel {
             )
             return
         }
+        activeSavedID = nil
         let access = SecurityScopedAccess(url: url)
         switch side {
         case .left:
@@ -386,28 +531,51 @@ final class DiffViewModel {
             )
             return
         }
+        // Renamed or moved since: the entry is recorded again under the folders' new paths.
+        if left.path(percentEncoded: false) != recent.leftPath || right.path(percentEncoded: false) != recent.rightPath {
+            settings.removeRecentComparison(recent)
+        }
         inheritedAccesses = []
-        adoptFolders(left: left, right: right)
+        if recent.isFiles == true {
+            adoptFiles(left: left, right: right)
+        } else {
+            adoptFolders(left: left, right: right)
+        }
     }
 
-    /// Opens the folders of a "Compare in New Window" request.
+    /// Opens the folders or files of a request (Compare in New Window, a drop, Open With, a
+    /// Services menu or a shortcut).
     func open(_ request: ComparisonRequest) {
+        Self.didRestoreLastSession = true
+        if request.rightBookmark.isEmpty {
+            // One item: it fills the left side (a file asks for the file to compare it with).
+            guard let left = BookmarkStore.resolve(request.leftBookmark) else { return }
+            openDropped([left], on: .left)
+            return
+        }
         guard let left = BookmarkStore.resolve(request.leftBookmark),
               let right = BookmarkStore.resolve(request.rightBookmark)
         else {
             alert = AlertMessage(
-                title: String(localized: "Folders Unavailable"),
-                message: String(localized: "The folders for this comparison can no longer be opened.")
+                title: request.kind == .files ? String(localized: "Files Unavailable") : String(localized: "Folders Unavailable"),
+                message: request.kind == .files
+                    ? String(localized: "The files for this comparison can no longer be opened.")
+                    : String(localized: "The folders for this comparison can no longer be opened.")
             )
             return
         }
-        adoptFolders(left: left, right: right)
+        if request.kind == .files {
+            adoptFiles(left: left, right: right)
+        } else {
+            adoptFolders(left: left, right: right)
+        }
     }
 
     /// Reopens the most recent comparison in the first window after launch.
     func restoreLastSessionIfNeeded() {
         guard !Self.didRestoreLastSession else { return }
         Self.didRestoreLastSession = true
+        settings.refreshRecentComparisons()
         guard !hasBothFolders, let recent = settings.recentComparisons.first,
               let left = BookmarkStore.resolve(recent.leftBookmark),
               let right = BookmarkStore.resolve(recent.rightBookmark)
@@ -418,7 +586,11 @@ final class DiffViewModel {
             guard FileManager.default.fileExists(atPath: left.path(percentEncoded: false)),
                   FileManager.default.fileExists(atPath: right.path(percentEncoded: false))
             else { return }
-            adoptFolders(left: left, right: right)
+            if recent.isFiles == true {
+                adoptFiles(left: left, right: right)
+            } else {
+                adoptFolders(left: left, right: right)
+            }
         }
     }
 
@@ -448,7 +620,9 @@ final class DiffViewModel {
         adoptFolders(left: left, right: right)
     }
 
-    private func adoptFolders(left: URL, right: URL) {
+    private func adoptFolders(left: URL, right: URL, saved: UUID? = nil) {
+        activeSavedID = saved
+        leaveFileComparison()
         leftAccess = SecurityScopedAccess(url: left)
         rightAccess = SecurityScopedAccess(url: right)
         leftFolderURL = left
@@ -470,10 +644,264 @@ final class DiffViewModel {
         hasScanned = false
         watchers.removeAll()
         undoManager?.removeAllActions(withTarget: self)
-        if let left = leftFolderURL, let right = rightFolderURL {
+        if isFileComparison, let left = leftFileURL, let right = rightFileURL {
+            settings.recordRecentComparison(left: left, right: right, isFiles: true)
+        } else if let left = leftFolderURL, let right = rightFolderURL {
             settings.recordRecentComparison(left: left, right: right)
         }
         rescan()
+    }
+
+    // MARK: - Saved comparisons
+
+    /// The window's saved comparison's settings, if it has any.
+    var overrides: ComparisonOverrides? {
+        activeSavedID.flatMap { settings.savedComparison(withID: $0)?.overrides }
+    }
+
+    /// The app's comparison settings with the saved comparison's in place.
+    var effectiveScanConfiguration: ScanConfiguration {
+        overrides?.applied(to: settings.scanConfiguration) ?? settings.scanConfiguration
+    }
+
+    var effectiveDetectsMoves: Bool {
+        overrides?.detectsMoves ?? settings.detectsMoves
+    }
+
+    var activeSavedComparison: RecentComparison? {
+        activeSavedID.flatMap { settings.savedComparison(withID: $0) }
+    }
+
+    func openSaved(_ saved: RecentComparison) {
+        guard canChangeFolders else { return }
+        guard editSession == nil else {
+            requestLeavingEdits { [weak self] in self?.openSaved(saved) }
+            return
+        }
+        guard let left = BookmarkStore.resolve(saved.leftBookmark, allowsMounting: true),
+              let right = BookmarkStore.resolve(saved.rightBookmark, allowsMounting: true)
+        else {
+            alert = AlertMessage(
+                title: saved.isFiles == true ? String(localized: "Files Unavailable") : String(localized: "Folders Unavailable"),
+                message: String(localized: "“\(saved.title)” can’t be opened. Its folders or files may have been moved, renamed or deleted, or are on a drive that isn’t connected.")
+            )
+            return
+        }
+        inheritedAccesses = []
+        settings.touchSavedComparison(saved.id, left: left, right: right)
+        if saved.isFiles == true {
+            adoptFiles(left: left, right: right, saved: saved.id)
+        } else {
+            adoptFolders(left: left, right: right, saved: saved.id)
+        }
+    }
+
+    /// File → Save Comparison…: names the current comparison (or edits its saved settings).
+    func beginSavingComparison() {
+        if let saved = activeSavedComparison {
+            savedComparisonDraft = saved
+            return
+        }
+        let left = isFileComparison ? leftFileURL : leftFolderURL
+        let right = isFileComparison ? rightFileURL : rightFolderURL
+        guard let left, let right,
+              let leftBookmark = BookmarkStore.bookmark(for: left),
+              let rightBookmark = BookmarkStore.bookmark(for: right)
+        else { return }
+        savedComparisonDraft = RecentComparison(
+            leftPath: left.path(percentEncoded: false),
+            rightPath: right.path(percentEncoded: false),
+            leftBookmark: leftBookmark,
+            rightBookmark: rightBookmark,
+            lastOpened: .now,
+            isFiles: isFileComparison ? true : nil,
+            name: "\(left.lastPathComponent) ↔ \(right.lastPathComponent)",
+            overrides: ComparisonOverrides()
+        )
+    }
+
+    /// Saves a recent comparison from the start screen.
+    func beginSaving(_ recent: RecentComparison) {
+        var draft = recent
+        draft.id = UUID()
+        draft.name = recent.pairTitle
+        draft.overrides = ComparisonOverrides()
+        savedComparisonDraft = draft
+    }
+
+    func editSaved(_ saved: RecentComparison) {
+        savedComparisonDraft = saved
+    }
+
+    /// Stores the sheet's draft. If this window shows those folders, it now uses the
+    /// saved settings (and rescans if they change what is compared).
+    func commitSavedComparison(_ draft: RecentComparison) {
+        var saved = draft
+        if saved.overrides?.isEmpty == true { saved.overrides = nil }
+        settings.saveComparison(saved)
+        savedComparisonDraft = nil
+        let left = (isFileComparison ? leftFileURL : leftFolderURL)?.path(percentEncoded: false)
+        let right = (isFileComparison ? rightFileURL : rightFolderURL)?.path(percentEncoded: false)
+        if activeSavedID == saved.id || (left == saved.leftPath && right == saved.rightPath) {
+            activeSavedID = saved.id
+            scanConfigurationDidChange()
+            moveDetectionSettingDidChange()
+        }
+    }
+
+    // MARK: - Two files
+
+    /// File → Compare Files…: one panel for both files, or a second one if only one is picked.
+    func chooseFiles() async {
+        guard canChangeFolders else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.title = String(localized: "Compare Files")
+        panel.message = String(localized: "Select two files to compare, or one to choose the other next.")
+        panel.prompt = String(localized: "Compare", comment: "Button of the panel that chooses files to compare")
+        guard await run(panel) == .OK else { return }
+        let urls = panel.urls
+        if urls.count >= 2 {
+            openFiles(left: urls[0], right: urls[1])
+        } else if let first = urls.first {
+            await chooseFile(toCompareWith: first)
+        }
+    }
+
+    /// Asks for the file to compare `left` with.
+    func chooseFile(toCompareWith left: URL) async {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.title = String(localized: "Compare “\(left.lastPathComponent)” With")
+        panel.prompt = String(localized: "Compare", comment: "Button of the panel that chooses files to compare")
+        panel.directoryURL = left.deletingLastPathComponent()
+        guard await run(panel) == .OK, let right = panel.url else { return }
+        openFiles(left: left, right: right)
+    }
+
+    /// Picks another file for one side of a two-file comparison.
+    func chooseFile(for side: Side) async {
+        guard canChangeFolders, isFileComparison else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.title = side == .left ? String(localized: "Choose Left File") : String(localized: "Choose Right File")
+        panel.directoryURL = fileURL(for: side)?.deletingLastPathComponent()
+        guard await run(panel) == .OK, let url = panel.url else { return }
+        let other = fileURL(for: side.opposite)
+        if let other {
+            openFiles(left: side == .left ? url : other, right: side == .left ? other : url)
+        }
+    }
+
+    private func run(_ panel: NSOpenPanel) async -> NSApplication.ModalResponse {
+        if let window = NSApp.keyWindow {
+            return await panel.beginSheetModal(for: window)
+        }
+        return panel.runModal()
+    }
+
+    func openFiles(left: URL, right: URL) {
+        guard canChangeFolders else { return }
+        guard editSession == nil else {
+            requestLeavingEdits { [weak self] in self?.openFiles(left: left, right: right) }
+            return
+        }
+        if left.standardizedFileURL.path(percentEncoded: false) == right.standardizedFileURL.path(percentEncoded: false) {
+            alert = AlertMessage(
+                title: String(localized: "Same File"),
+                message: String(localized: "Choose two different files to compare.")
+            )
+            return
+        }
+        inheritedAccesses = []
+        adoptFiles(left: left, right: right)
+    }
+
+    private func adoptFiles(left: URL, right: URL, saved: UUID? = nil) {
+        activeSavedID = saved
+        leftAccess = SecurityScopedAccess(url: left)
+        rightAccess = SecurityScopedAccess(url: right)
+        comparisonKind = .files
+        leftFileURL = left
+        rightFileURL = right
+        leftFolderURL = left.deletingLastPathComponent()
+        rightFolderURL = right.deletingLastPathComponent()
+        folderPairDidChange()
+    }
+
+    private func leaveFileComparison() {
+        comparisonKind = .folders
+        leftFileURL = nil
+        rightFileURL = nil
+    }
+
+    /// Items dropped on the start screen: two files or two folders fill both sides; one
+    /// folder fills `side`; one file asks for the file to compare it with.
+    @discardableResult
+    func openDropped(_ urls: [URL], on side: Side) -> Bool {
+        guard canChangeFolders, var first = urls.first else { return false }
+        let isFolder = { (url: URL) in !FilePairScanner.isFile(url) }
+        if urls.count >= 2 {
+            var second = urls[1]
+            // The first in the selection goes left; holding Option swaps them.
+            if NSEvent.modifierFlags.contains(.option) { swap(&first, &second) }
+            switch (isFolder(first), isFolder(second)) {
+            case (false, false):
+                openFiles(left: first, right: second)
+            case (true, true):
+                guard editSession == nil else { return false }
+                inheritedAccesses = []
+                adoptFolders(left: first, right: second)
+            default:
+                alert = AlertMessage(
+                    title: String(localized: "Can’t Compare a File with a Folder"),
+                    message: String(localized: "Drop two folders, or two files.")
+                )
+                return false
+            }
+            return true
+        }
+        if isFolder(first) {
+            setFolder(first, for: side)
+        } else if isFileComparison, let other = fileURL(for: side.opposite) {
+            openFiles(left: side == .left ? first : other, right: side == .left ? other : first)
+        } else {
+            Task { await chooseFile(toCompareWith: first) }
+        }
+        return true
+    }
+
+    private func rescanFiles() {
+        guard let left = leftFileURL, let right = rightFileURL else { return }
+        scanTask?.cancel()
+        scanGeneration += 1
+        let generation = scanGeneration
+        let configuration = effectiveScanConfiguration
+        scanConfiguration = configuration
+        let isInitialScan = !hasScanned
+        let start = ContinuousClock.now
+        isScanning = true
+        scanProgress = ScanProgress(phase: .comparing)
+        scanTask = Task { [weak self] in
+            do {
+                let node = try await FilePairScanner.node(left: left, right: right, options: configuration.options)
+                guard let self, self.scanGeneration == generation else { return }
+                self.scanIssues = []
+                self.finishScan([node], isInitialScan: isInitialScan, duration: ContinuousClock.now - start)
+                if self.selectedIDs != [node.id] { self.select(nodeID: node.id) }
+            } catch {
+                guard let self, self.scanGeneration == generation else { return }
+                self.isScanning = false
+                guard !(error is CancellationError) else { return }
+                self.alert = AlertMessage(title: String(localized: "Couldn’t Compare Files"), message: error.localizedDescription)
+            }
+        }
     }
 
     /// Swaps the folders and mirrors the existing results instead of rescanning.
@@ -489,6 +917,16 @@ final class DiffViewModel {
         rightFolderURL = previousLeft
         swap(&leftAccess, &rightAccess)
         undoManager?.removeAllActions(withTarget: self)
+        if isFileComparison, let left = rightFileURL, let right = leftFileURL {
+            // The node is named after the left file: compare again rather than mirror.
+            clearSelection()
+            hasScanned = false
+            leftFileURL = left
+            rightFileURL = right
+            settings.recordRecentComparison(left: left, right: right, isFiles: true)
+            rescan()
+            return
+        }
 
         if let left = leftFolderURL, let right = rightFolderURL {
             settings.recordRecentComparison(left: left, right: right)
@@ -523,6 +961,10 @@ final class DiffViewModel {
     }
 
     func rescan() {
+        if isFileComparison {
+            rescanFiles()
+            return
+        }
         guard let left = leftFolderURL, let right = rightFolderURL else { return }
         scanTask?.cancel()
         refreshTask?.cancel()
@@ -532,7 +974,7 @@ final class DiffViewModel {
         scanGeneration += 1
         scanStartEventID = FolderWatcher.currentEventID
         let generation = scanGeneration
-        let configuration = settings.scanConfiguration
+        let configuration = effectiveScanConfiguration
         scanConfiguration = configuration
         let rules = configuration.rules
         self.rules = rules
@@ -540,10 +982,16 @@ final class DiffViewModel {
         let start = ContinuousClock.now
         logger.info("Scanning \(left.path(percentEncoded: false), privacy: .private) vs \(right.path(percentEncoded: false), privacy: .private)")
 
+        LongOperations.shared.cancel(scanActivity)
+        let activity = LongOperations.shared.begin(.scan, model: self)
+        scanActivity = activity
         let reportProgress: FolderScanner.ProgressHandler = { [weak self] progress in
             Task { @MainActor [weak self] in
                 guard let self, self.scanGeneration == generation, self.isScanning else { return }
                 self.scanProgress = progress
+                let fraction = progress.phase == .comparing && progress.filesToCompare > 0
+                    ? Double(progress.filesCompared) / Double(progress.filesToCompare) : nil
+                LongOperations.shared.update(activity, fraction: fraction)
             }
         }
 
@@ -558,15 +1006,29 @@ final class DiffViewModel {
                     options: configuration.options,
                     progress: reportProgress
                 )
-                guard let self, self.scanGeneration == generation else { return }
+                guard let self, self.scanGeneration == generation else {
+                    LongOperations.shared.cancel(activity)
+                    return
+                }
                 self.scanIssues = outcome.issues
                 self.finishScan(outcome.nodes, isInitialScan: isInitialScan, duration: ContinuousClock.now - start)
+                LongOperations.shared.end(
+                    activity,
+                    title: String(localized: "Comparison finished", comment: "Notification after a long scan"),
+                    body: "\(self.windowName) · " + String(localized: "\(self.summary.differences) differences", comment: "Notification after a long scan")
+                )
             } catch {
-                guard let self, self.scanGeneration == generation else { return }
+                guard let self, self.scanGeneration == generation else {
+                    LongOperations.shared.cancel(activity)
+                    return
+                }
                 self.isScanning = false
                 if !(error is CancellationError) {
                     self.logger.error("Scan failed: \(error.localizedDescription, privacy: .public)")
                     self.alert = AlertMessage(title: String(localized: "Scan Failed"), message: error.localizedDescription)
+                    LongOperations.shared.end(activity, title: String(localized: "Comparison couldn’t finish", comment: "Notification after a long scan failed"), body: self.windowName)
+                } else {
+                    LongOperations.shared.cancel(activity)
                 }
             }
         }
@@ -574,6 +1036,7 @@ final class DiffViewModel {
 
     func cancelScan() {
         guard isScanning else { return }
+        LongOperations.shared.cancel(scanActivity)
         scanTask?.cancel()
         scanTask = nil
         scanGeneration += 1
@@ -582,7 +1045,7 @@ final class DiffViewModel {
 
     /// Called (debounced) when ignore patterns or comparison options change.
     func scanConfigurationDidChange() {
-        guard hasBothFolders, settings.scanConfiguration != scanConfiguration else { return }
+        guard hasBothFolders, effectiveScanConfiguration != scanConfiguration else { return }
         rescan()
     }
 
@@ -623,6 +1086,7 @@ final class DiffViewModel {
     /// Installs a new tree and updates everything derived from it.
     /// `changedPaths` containing `""` means the whole tree changed.
     func applyTree(_ nodes: [DiffNode], changedPaths: [String], detectMoves: Bool) {
+        let previousNodes = rootNodes
         rootNodes = nodes
         moves = validMoves(moves, in: nodes)
         var count = 0
@@ -640,22 +1104,19 @@ final class DiffViewModel {
         rebuildSidebar()
         refreshSelection(changedPaths: changedPaths)
         replanOpenBatchSync()
-        if detectMoves {
+        // Changes that can't create or remove a possible move (edits of files on both sides)
+        // leave a running detection alone: on large, busy folders restarting it on every
+        // change could keep it from ever finishing.
+        if detectMoves, changedPaths == [""] || Self.affectsMoveCandidates(changedPaths, old: previousNodes, new: nodes) {
             scheduleMoveDetection(after: changedPaths == [""] ? .zero : .milliseconds(400))
         }
     }
 
     /// Keeps an open Sync sheet's dry run in step with the folders: it shows (and the sync
-    /// runs) what is on disk now. Unticked operations stay unticked.
+    /// runs) what is on disk now. Bursts of changes are planned once; ticks are kept.
     private func replanOpenBatchSync() {
-        guard var session = batchSync, !session.isRunning else { return }
-        func key(_ operation: SyncOperation) -> String {
-            "\(operation.kind.rawValue)|\(operation.destination.rawValue)|\(operation.path)"
-        }
-        let excludedKeys = Set(session.plan.operations.filter { session.excluded.contains($0.id) }.map(key))
-        session.plan = makeBatchPlan(for: session)
-        session.excluded = Set(session.plan.operations.filter { excludedKeys.contains(key($0)) }.map(\.id))
-        batchSync = session
+        guard let session = batchSync, !session.isRunning, session.result == nil else { return }
+        scheduleBatchPlan(after: .milliseconds(300))
     }
 
     private func recomputeSummary() {
@@ -694,6 +1155,11 @@ final class DiffViewModel {
     /// Queues paths (relative to the roots) whose tree nodes must be rebuilt.
     func scheduleRefresh(_ paths: Set<String>) {
         guard !paths.isEmpty else { return }
+        if isFileComparison {
+            // Paths are relative to folders that aren't scanned: compare the two files again.
+            if !isScanning { rescan() }
+            return
+        }
         pendingRefreshPaths.formUnion(paths)
         drainRefreshQueue()
     }
@@ -741,7 +1207,25 @@ final class DiffViewModel {
 
     private func restartWatchers(since eventID: UInt64? = nil) {
         watchers.removeAll()
+        hasNetworkFolder = Side.allCases.contains { side in
+            guard let root = folderURL(for: side) else { return false }
+            return (try? root.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == false
+        }
         guard settings.watchForChanges, hasScanned else { return }
+        if isFileComparison {
+            // A file's parent folder is watched; only events for the two files count.
+            for side in Side.allCases {
+                guard let file = fileURL(for: side) else { continue }
+                let parentPath = FolderWatcher.canonicalPath(file.deletingLastPathComponent().path(percentEncoded: false))
+                let watcher = FolderWatcher(path: parentPath, since: eventID) { [weak self] paths, requiresRescan in
+                    Task { @MainActor [weak self] in
+                        self?.handleFileEvents(paths, requiresRescan: requiresRescan)
+                    }
+                }
+                if let watcher { watchers.append(watcher) }
+            }
+            return
+        }
         for side in Side.allCases {
             guard let root = folderURL(for: side) else { continue }
             let rootPath = FolderWatcher.canonicalPath(root.path(percentEncoded: false))
@@ -758,6 +1242,14 @@ final class DiffViewModel {
     /// one rescan, which the remembered results make fast; refreshing each path on its own
     /// costs time on the main thread for every one of them.
     private static let maximumIncrementalPaths = 500
+
+    private func handleFileEvents(_ paths: [String], requiresRescan: Bool) {
+        guard hasScanned, !watchers.isEmpty, !isScanning else { return }
+        let files = Set(Side.allCases.compactMap { fileURL(for: $0) }.map { FolderWatcher.canonicalPath($0.path(percentEncoded: false)) })
+        if requiresRescan || paths.contains(where: { files.contains($0.hasSuffix("/") ? String($0.dropLast()) : $0) }) {
+            rescan()
+        }
+    }
 
     private func handleFileSystemEvents(_ paths: [String], rootPath: String, requiresRescan: Bool) {
         guard hasScanned, !watchers.isEmpty else { return }
@@ -789,30 +1281,64 @@ final class DiffViewModel {
 
     // MARK: - Move detection
 
+    /// Whether changes at `paths` touch an item that exists on one side only (before or after
+    /// the change), which is what move detection pairs.
+    static func affectsMoveCandidates(_ paths: [String], old: [DiffNode], new: [DiffNode]) -> Bool {
+        func containsOneSided(_ node: DiffNode) -> Bool {
+            if node.status == .leftOnly || node.status == .rightOnly { return true }
+            guard node.isDirectory, node.status != .identical, node.status != .ignored else { return false }
+            return (node.children ?? []).contains(where: containsOneSided)
+        }
+        for path in paths {
+            if path.isEmpty { return true }
+            for tree in [old, new] {
+                if let node = DiffTree.node(at: path, in: tree), containsOneSided(node) { return true }
+            }
+        }
+        return false
+    }
+
     func scheduleMoveDetection(after delay: Duration) {
         moveTask?.cancel()
-        guard settings.detectsMoves, hasScanned else {
+        guard effectiveDetectsMoves, hasScanned, !isFileComparison else {
             if !moves.isEmpty { applyMoves(MoveMap()) }
             isDetectingMoves = false
+            moveDetectionProgress = nil
             return
         }
         let nodes = rootNodes
         let generation = scanGeneration
         let method = scanConfiguration?.options.comparisonMethod ?? settings.comparisonMethod
+        moveDetectionRun += 1
+        let run = moveDetectionRun
         moveTask = Task { [weak self, scanner] in
             if delay > .zero {
                 try? await Task.sleep(for: delay)
             }
-            guard let self, !Task.isCancelled, self.scanGeneration == generation else { return }
+            guard let self else { return }
+            // However this ends (finished, failed, cancelled, or made stale by a new scan),
+            // the spinner goes away unless a newer detection has taken over.
+            defer {
+                if self.moveDetectionRun == run {
+                    self.isDetectingMoves = false
+                    self.moveDetectionProgress = nil
+                }
+            }
+            guard !Task.isCancelled, self.scanGeneration == generation else { return }
             self.isDetectingMoves = true
+            let report: @Sendable (MoveDetectionProgress) -> Void = { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isDetectingMoves, self.scanGeneration == generation else { return }
+                    self.moveDetectionProgress = progress
+                }
+            }
             do {
-                let detected = try await scanner.detectMoves(in: nodes, method: method)
+                let detected = try await scanner.detectMoves(in: nodes, method: method, progress: report)
                 guard !Task.isCancelled, self.scanGeneration == generation else { return }
                 self.isDetectingMoves = false
+                self.moveDetectionProgress = nil
                 self.applyMoves(self.validMoves(detected, in: self.rootNodes))
-            } catch {
-                self.isDetectingMoves = false
-            }
+            } catch {}
         }
     }
 

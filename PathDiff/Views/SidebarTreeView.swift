@@ -87,13 +87,15 @@ private struct SidebarHeader: View {
     }
 }
 
-/// Narrows the sidebar to one type of file, such as videos or photos.
+/// Narrows the sidebar to one type of file (such as videos or photos), to files over a size
+/// or modified in a period; and orders the Changes list.
 private struct FileTypeFilterMenu: View {
     let viewModel: DiffViewModel
+    @State private var isEditingDateRange = false
 
     var body: some View {
         Menu {
-            Picker("Show", selection: Binding(get: { viewModel.typeFilter }, set: { viewModel.typeFilter = $0 })) {
+            Picker("Type", selection: Binding(get: { viewModel.typeFilter }, set: { viewModel.typeFilter = $0 })) {
                 Label("All Files", systemImage: "doc.on.doc").tag(FileCategory?.none)
                 Divider()
                 ForEach(FileCategory.allCases) { category in
@@ -101,17 +103,102 @@ private struct FileTypeFilterMenu: View {
                 }
             }
             .pickerStyle(.inline)
+            Picker("Size", selection: Binding(get: { viewModel.attributeFilter.size }, set: { viewModel.attributeFilter.size = $0 })) {
+                ForEach(SizeFilter.allCases) { size in
+                    Text(size.title).tag(size)
+                }
+            }
+            .pickerStyle(.inline)
+            Picker("Date Modified", selection: Binding(get: { viewModel.attributeFilter.date }, set: { viewModel.attributeFilter.date = $0 })) {
+                ForEach(DateFilter.presets, id: \.self) { date in
+                    Text(date.title).tag(date)
+                }
+                if viewModel.attributeFilter.date.isCustom {
+                    Text(viewModel.attributeFilter.date.title).tag(viewModel.attributeFilter.date)
+                }
+            }
+            .pickerStyle(.inline)
+            Button("Custom Date Range…") { isEditingDateRange = true }
+            if viewModel.sidebarMode == .changes {
+                Picker("Sort Changes By", selection: Binding(get: { viewModel.changeSort }, set: { viewModel.changeSort = $0 })) {
+                    ForEach(ChangeSort.allCases) { sort in
+                        Text(sort.title).tag(sort)
+                    }
+                }
+                .pickerStyle(.inline)
+            }
+            if viewModel.isFileFilterActive {
+                Divider()
+                Button("Show All Files") {
+                    viewModel.typeFilter = nil
+                    viewModel.attributeFilter = AttributeFilter()
+                }
+            }
         } label: {
-            Image(systemName: viewModel.typeFilter == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-                .foregroundStyle(viewModel.typeFilter == nil ? Color.secondary : Color.accentColor)
+            Image(systemName: isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(viewModel.typeFilter.map { String(localized: "Showing only \($0.title)", comment: "The argument is a file type such as Videos") }
-              ?? String(localized: "Show only one type of file"))
-        .accessibilityLabel("File type filter")
-        .accessibilityValue(viewModel.typeFilter?.title ?? String(localized: "All files"))
+        .help(helpText)
+        .accessibilityLabel("File filter")
+        .accessibilityValue(filterDescriptions.isEmpty ? String(localized: "All files") : filterDescriptions.joined(separator: ", "))
+        .popover(isPresented: $isEditingDateRange, arrowEdge: .bottom) {
+            DateRangeEditor(initial: viewModel.attributeFilter.date) { range in
+                viewModel.attributeFilter.date = range
+                isEditingDateRange = false
+            }
+        }
+    }
+
+    private var isActive: Bool {
+        viewModel.isFileFilterActive || (viewModel.sidebarMode == .changes && viewModel.changeSort != .name)
+    }
+
+    private var filterDescriptions: [String] {
+        var parts: [String] = []
+        if let type = viewModel.typeFilter { parts.append(type.title) }
+        if viewModel.attributeFilter.size != .any { parts.append(viewModel.attributeFilter.size.title) }
+        if viewModel.attributeFilter.date != .any { parts.append(viewModel.attributeFilter.date.title) }
+        return parts
+    }
+
+    private var helpText: String {
+        let parts = filterDescriptions
+        guard !parts.isEmpty else { return String(localized: "Filter by type, size or date, and sort the Changes list") }
+        return String(localized: "Showing only \(parts.joined(separator: ", "))", comment: "The argument lists the active filters, such as “Videos, Over 100 MB”")
+    }
+}
+
+/// Picks the first and last day of a custom date filter.
+private struct DateRangeEditor: View {
+    let onApply: (DateFilter) -> Void
+    @State private var from: Date
+    @State private var to: Date
+
+    init(initial: DateFilter, onApply: @escaping (DateFilter) -> Void) {
+        self.onApply = onApply
+        if case .custom(let from, let to) = initial {
+            _from = State(initialValue: from)
+            _to = State(initialValue: to)
+        } else {
+            _from = State(initialValue: Calendar.current.date(byAdding: .day, value: -7, to: .now) ?? .now)
+            _to = State(initialValue: .now)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 12) {
+            Form {
+                DatePicker("From", selection: $from, displayedComponents: .date)
+                DatePicker("To", selection: $to, displayedComponents: .date)
+            }
+            Button("Apply") { onApply(.custom(from: from, to: to)) }
+                .keyboardShortcut(.defaultAction)
+        }
+        .padding(16)
+        .frame(width: 260)
     }
 }
 
@@ -248,6 +335,7 @@ struct SidebarRowView: View, Equatable {
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.primary.opacity(0.07)))
                     .help("\(node.differenceCount) differing items inside")
+                    .accessibilityLabel("\(node.differenceCount) differing items inside")
             }
             if let move = row.move {
                 MoveBadge(match: move)
@@ -257,6 +345,16 @@ struct SidebarRowView: View, Equatable {
         }
         .padding(.leading, CGFloat(row.depth) * 14)
         .help(helpText)
+        // One element per row; the disclosure triangle becomes an action, since VoiceOver
+        // users also expand with the arrow keys like everyone else.
+        .accessibilityElement(children: .combine)
+        .accessibilityActions {
+            if node.hasChildren {
+                Button(row.isExpanded ? String(localized: "Collapse \(node.name)") : String(localized: "Expand \(node.name)")) {
+                    onToggle(false)
+                }
+            }
+        }
     }
 
     private var helpText: String {
@@ -281,7 +379,7 @@ struct SidebarRowView: View, Equatable {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(row.isExpanded ? String(localized: "Collapse \(node.name)") : String(localized: "Expand \(node.name)"))
+            .accessibilityHidden(true)
         } else {
             Color.clear.frame(width: 12, height: 16)
         }
@@ -400,6 +498,13 @@ struct ChangeRowView: View {
                     .truncationMode(.head)
             }
             Spacer(minLength: 4)
+            if node.leftMetadata?.isCloudPlaceholder == true || node.rightMetadata?.isCloudPlaceholder == true {
+                Image(systemName: "icloud")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .help("Not downloaded to this Mac, so compared by size and date only. Open it to download and compare its contents.")
+                    .accessibilityLabel("Not downloaded")
+            }
             if let move = row.move {
                 if !move.isExact {
                     Image(systemName: "pencil")
@@ -414,6 +519,7 @@ struct ChangeRowView: View {
         }
         .padding(.vertical, 1)
         .help(helpText)
+        .accessibilityElement(children: .combine)
     }
 
     private var subtitle: String {
@@ -439,7 +545,7 @@ private struct SidebarEmptyState: View {
         if viewModel.hasScanned && !viewModel.isScanning {
             if !viewModel.searchQuery.isEmpty {
                 ContentUnavailableView.search(text: viewModel.searchText)
-            } else if viewModel.isKindFilterActive || viewModel.typeFilter != nil {
+            } else if viewModel.isKindFilterActive || viewModel.isFileFilterActive {
                 ContentUnavailableView {
                     Label("Nothing to Show", systemImage: "line.3.horizontal.decrease")
                 } description: {
@@ -503,6 +609,8 @@ struct NodeContextMenu: View {
         Button("Copy to “\(left)”") { viewModel.copy(node, direction: .rightToLeft) }
             .disabled(!viewModel.canCopy(node, direction: .rightToLeft))
         Button("Sync…") { viewModel.beginBatchSync(ids: [node.id]) }
+        Button("Export Changed Files…") { viewModel.beginExport(ids: [node.id]) }
+            .disabled(!viewModel.canExportChanges || node.status == .identical || node.status == .ignored)
 
         if node.isDirectory {
             Button("Compare in New Window") {
@@ -566,6 +674,8 @@ struct NodeContextMenu: View {
         Button("Copy \(nodes.count) Items to “\(left)”") { viewModel.copy(nodes, direction: .rightToLeft) }
             .disabled(!viewModel.canCopy(nodes, direction: .rightToLeft))
         Button("Sync \(nodes.count) Items…") { viewModel.beginBatchSync(ids: Set(nodes.map(\.id))) }
+        Button("Export Changed Files…") { viewModel.beginExport(ids: Set(nodes.map(\.id))) }
+            .disabled(!viewModel.canExportChanges)
         Divider()
         Button("Copy Relative Paths") {
             FinderActions.copyToPasteboard(nodes.map(\.relativePath).joined(separator: "\n"))
@@ -658,9 +768,23 @@ struct SummaryStatusBar: View {
                 if !viewModel.scanIssues.isEmpty {
                     ScanIssuesButton(viewModel: viewModel)
                 }
+                if viewModel.hasNetworkFolder && viewModel.settings.watchForChanges && !viewModel.isDetectingMoves {
+                    Label("Network folder", systemImage: "network")
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(.secondary)
+                        .help("Live updates aren’t available on network volumes: changes made by other computers aren’t noticed. Use Refresh (⌘R) to see them.")
+                        .accessibilityLabel("Live updates aren’t available on network volumes. Use Refresh (⌘R).")
+                }
                 if viewModel.isDetectingMoves {
                     ProgressView().controlSize(.mini)
-                    Text("Finding moves…").foregroundStyle(.tertiary)
+                    if let progress = viewModel.moveDetectionProgress, progress.totalFiles >= 50 {
+                        Text("Finding moves: \(progress.hashedFiles) of \(progress.totalFiles) files (\(DisplayFormat.byteCount(progress.totalBytes)))", comment: "Sidebar status while move detection reads files. The last argument is a size, for example “32 GB”.")
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .help("PathDiff reads files that exist on one side only, to find the ones that were moved or renamed. Files it has read are remembered.")
+                    } else {
+                        Text("Finding moves…").foregroundStyle(.tertiary)
+                    }
                 } else if viewModel.isPerformingFileOperation {
                     ProgressView().controlSize(.mini)
                 }

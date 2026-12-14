@@ -15,16 +15,22 @@ struct BatchSyncSheet: View {
         if let session = viewModel.batchSync {
             VStack(spacing: 0) {
                 header(session)
-                options(session)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 16)
-                Divider()
-                summary(session)
-                OperationList(viewModel: viewModel, session: session)
+                if let result = session.result {
+                    Divider()
+                    BatchSyncResultView(viewModel: viewModel, result: result)
+                } else {
+                    options(session)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 16)
+                    Divider()
+                    summary(session)
+                    warnings(session)
+                    OperationList(viewModel: viewModel, session: session)
+                }
                 Divider()
                 footer(session)
             }
-            .frame(width: 760, height: 640)
+            .frame(width: 760, height: 680)
         }
     }
 
@@ -35,7 +41,9 @@ struct BatchSyncSheet: View {
             IconTile(systemName: "arrow.triangle.2.circlepath", color: .accentColor, size: 40)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Sync Folders").font(.title3.weight(.semibold))
-                Text("This is a dry run: review every change below. Nothing is written until you click Sync.")
+                Text(session.result == nil
+                    ? String(localized: "This is a dry run: review every change below. Nothing is written until you click Sync.")
+                    : String(localized: "The sync has ended. Here is what it did."))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -127,6 +135,17 @@ struct BatchSyncSheet: View {
                                 }
                             }
                         }
+                    }
+                }
+                GridRow(alignment: .top) {
+                    Text("Safety").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !isMerge {
+                            Toggle("Don’t replace files that are newer in “\(destination)”", isOn: binding(\.options.keepNewerFiles))
+                                .help("Files whose copy in the destination was changed more recently start unticked")
+                        }
+                        Toggle("Verify each copy against the original", isOn: binding(\.options.verifyCopies))
+                            .help("Reads every copied file back from the disk and compares it. Slower; useful for USB drives and memory cards.")
                     }
                 }
             }
@@ -241,7 +260,10 @@ struct BatchSyncSheet: View {
                 }
             }
             Spacer()
-            if !parts.isEmpty {
+            if session.isPlanning {
+                ProgressView().controlSize(.small)
+                Text("Planning…").font(.caption).foregroundStyle(.secondary)
+            } else if !parts.isEmpty {
                 Label(undoable ? String(localized: "Undo with ⌘Z") : String(localized: "Too large to undo"), systemImage: undoable ? "arrow.uturn.backward" : "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(undoable ? Color.secondary : Color.orange)
@@ -254,46 +276,218 @@ struct BatchSyncSheet: View {
         .accessibilityLabel(parts.isEmpty ? String(localized: "Nothing to do") : parts.joined(separator: " "))
     }
 
+    // MARK: Warnings
+
+    /// Problems the sync would run into: not enough space, a drive without a Trash.
+    @ViewBuilder
+    private func warnings(_ session: BatchSyncSession) -> some View {
+        let shortfall = viewModel.batchSyncSpaceShortfall(session)
+        let deletes = viewModel.batchSyncDeletesPermanently(session)
+        if shortfall != nil || deletes {
+            VStack(alignment: .leading, spacing: 8) {
+                if shortfall != nil {
+                    Label {
+                        Text(viewModel.batchSyncBlocker(session) ?? "")
+                    } icon: {
+                        Image(systemName: "externaldrive.badge.exclamationmark").foregroundStyle(.red)
+                    }
+                }
+                if deletes {
+                    let side = session.volumes.sidesWithoutTrash.sorted { $0.rawValue < $1.rawValue }.first ?? .right
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label {
+                            Text("“\(viewModel.sideName(side))” is on a drive without a Trash, so the items to remove there will be deleted permanently.")
+                        } icon: {
+                            Image(systemName: "trash.slash").foregroundStyle(.red)
+                        }
+                        Toggle("Delete these items permanently", isOn: binding(\.confirmsPermanentDeletion))
+                            .padding(.leading, 24)
+                    }
+                }
+            }
+            .font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .background(Color.red.opacity(0.07))
+            .overlay(alignment: .bottom) { Divider() }
+        }
+    }
+
     // MARK: Footer
 
     @ViewBuilder
     private func footer(_ session: BatchSyncSession) -> some View {
         HStack(spacing: 12) {
-            if let progress = session.progress, session.isRunning {
-                ProgressView(value: Double(progress.completed), total: Double(max(progress.total, 1)))
-                    .frame(width: 180)
-                Text("\(progress.completed) of \(progress.total) · \(progress.currentPath)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } else if let error = session.errorMessage {
-                Label(error, systemImage: "exclamationmark.octagon.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
-            } else {
+            if let result = session.result {
                 Button {
-                    viewModel.copyBatchSyncPlan()
+                    Task { await viewModel.exportBatchSyncLog() }
                 } label: {
-                    Label("Copy Dry Run", systemImage: "doc.on.clipboard")
+                    Label("Export Log…", systemImage: "square.and.arrow.down")
                 }
-                .help("Copy the list of planned operations as text")
+                .help("Save what the sync did, skipped and couldn’t do as a text file")
+                if result.canUndo {
+                    Text("Undo with ⌘Z").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { viewModel.closeBatchSync() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                if let progress = session.progress, session.isRunning {
+                    ProgressDetails(progress: progress)
+                } else if let error = session.errorMessage {
+                    Label(error, systemImage: "exclamationmark.octagon.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                } else {
+                    Button {
+                        viewModel.copyBatchSyncPlan()
+                    } label: {
+                        Label("Copy Dry Run", systemImage: "doc.on.clipboard")
+                    }
+                    .help("Copy the list of planned operations as text")
+                }
+                Spacer()
+                Button(session.isRunning ? String(localized: "Stop") : String(localized: "Cancel")) { viewModel.cancelBatchSync() }
+                    .keyboardShortcut(.cancelAction)
+                let included = session.plan.operations.count - session.excluded.count
+                let trashes = !session.plan.operations(of: .trash, excluding: session.excluded).isEmpty
+                let deletes = viewModel.batchSyncDeletesPermanently(session)
+                let blocker = viewModel.batchSyncBlocker(session)
+                Button(deletes ? String(localized: "Sync and Delete") : trashes ? String(localized: "Sync and Move to Trash") : String(localized: "Sync")) { viewModel.runBatchSync() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .tint(trashes ? .red : .accentColor)
+                    .disabled(session.isRunning || session.isPlanning || included == 0 || blocker != nil)
+                    .help(blocker ?? "")
             }
-            Spacer()
-            Button(session.isRunning ? String(localized: "Stop") : String(localized: "Cancel")) { viewModel.cancelBatchSync() }
-                .keyboardShortcut(.cancelAction)
-            let included = session.plan.operations.count - session.excluded.count
-            let trashes = !session.plan.operations(of: .trash, excluding: session.excluded).isEmpty
-            Button(trashes ? String(localized: "Sync and Move to Trash") : String(localized: "Sync")) { viewModel.runBatchSync() }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .tint(trashes ? .red : .accentColor)
-                .disabled(session.isRunning || included == 0)
         }
         .controlSize(.large)
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+    }
+}
+
+/// A running sync's progress: bytes, speed, time left and the current file.
+private struct ProgressDetails: View {
+    let progress: BatchSyncProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ProgressView(value: progress.fraction)
+                .frame(width: 260)
+            Text(status)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Text(progress.isVerifying ? String(localized: "Verifying \(progress.currentPath)") : progress.currentPath)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 360, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var status: String {
+        guard progress.totalBytes > 0 else {
+            return String(localized: "\(progress.completed) of \(progress.total) items")
+        }
+        var parts = [String(localized: "\(DisplayFormat.byteCount(progress.copiedBytes)) of \(DisplayFormat.byteCount(progress.totalBytes))", comment: "Sync progress: bytes copied of the total")]
+        if progress.bytesPerSecond > 0 {
+            parts.append(String(localized: "\(DisplayFormat.byteCount(Int64(progress.bytesPerSecond)))/s", comment: "Sync speed, for example “45 MB/s”"))
+        }
+        if let remaining = progress.secondsRemaining, remaining >= 1 {
+            let duration = Duration.seconds(remaining.rounded()).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+            parts.append(String(localized: "about \(duration) left", comment: "Sync progress: time remaining, for example “about 2 min, 10 sec left”"))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// A finished sync: what was done, what failed and why.
+private struct BatchSyncResultView: View {
+    let viewModel: DiffViewModel
+    let result: BatchSyncResult
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.system(size: 30))
+                    .foregroundStyle(color)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline)
+                    Text(details).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if !result.failures.isEmpty || !result.held.isEmpty {
+                List {
+                    if !result.failures.isEmpty {
+                        Section("Couldn’t Sync") {
+                            ForEach(Array(result.failures.enumerated()), id: \.offset) { _, failure in
+                                row(failure, symbol: "xmark.octagon.fill", color: .red)
+                            }
+                        }
+                    }
+                    if !result.held.isEmpty {
+                        Section("Not Deleted") {
+                            ForEach(Array(result.held.enumerated()), id: \.offset) { _, held in
+                                row(held, symbol: "pause.circle.fill", color: .orange)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            } else {
+                Spacer()
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func row(_ failure: SyncFailure, symbol: String, color: Color) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(failure.path.isEmpty ? String(localized: "The sync") : failure.path).font(.callout.monospaced()).lineLimit(1).truncationMode(.head)
+                Text(failure.message).font(.caption).foregroundStyle(.secondary)
+            }
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(color)
+        }
+    }
+
+    private var symbol: String {
+        if result.stopReason != nil || result.wasCancelled { return "stop.circle.fill" }
+        return result.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+    }
+
+    private var color: Color {
+        if result.stopReason != nil || result.wasCancelled || !result.failures.isEmpty { return .orange }
+        return Palette.extra
+    }
+
+    private var title: String {
+        if let reason = result.stopReason {
+            return String(localized: "Stopped after \(result.completed) of \(result.total) items: \(reason)", comment: "Sync summary after an error ended the sync early. The last argument is the error.")
+        }
+        if result.wasCancelled {
+            return String(localized: "Stopped after \(result.completed) of \(result.total) items", comment: "Sync summary after the user clicked Stop")
+        }
+        if !result.failures.isEmpty {
+            return String(localized: "\(result.completed) of \(result.total) items synced; \(result.failures.count) problems")
+        }
+        return String(localized: "\(result.completed) items synced")
+    }
+
+    private var details: String {
+        let duration = Duration.seconds(max(1, result.duration.rounded())).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+        var parts = [String(localized: "\(DisplayFormat.byteCount(result.copiedBytes)) copied in \(duration)", comment: "Sync summary, for example “3.2 GB copied in 4 min, 12 sec”")]
+        if result.skipped > 0 { parts.append(String(localized: "\(result.skipped) skipped")) }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -307,6 +501,26 @@ private struct OperationList: View {
             section(.rename, title: String(localized: "Rename"), systemImage: "arrow.turn.down.right", color: ChangeKind.moved.color)
             section(.copy, title: String(localized: "Copy"), systemImage: "doc.on.doc", color: .accentColor)
             section(.trash, title: String(localized: "Move to Trash"), systemImage: "trash", color: Palette.missing)
+            if !session.plan.conflicts.isEmpty {
+                Section {
+                    ForEach(session.plan.conflicts) { conflict in
+                        ConflictRow(viewModel: viewModel, conflict: conflict)
+                    }
+                } header: {
+                    HStack(spacing: 8) {
+                        IconTile(systemName: "exclamationmark.2", color: .orange, size: 18)
+                        Text("Conflicts")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(DisplayFormat.count(session.plan.conflicts.count))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Text("Changed on both sides at about the same time. Pick the copy to keep, or skip it.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             if !session.plan.skipped.isEmpty {
                 Section("Skipped") {
                     ForEach(session.plan.skipped, id: \.path) { item in
@@ -324,7 +538,7 @@ private struct OperationList: View {
         }
         .listStyle(.inset)
         .overlay {
-            if session.plan.operations.isEmpty && session.plan.skipped.isEmpty {
+            if session.plan.operations.isEmpty && session.plan.skipped.isEmpty && session.plan.conflicts.isEmpty && !session.isPlanning {
                 ContentUnavailableView("Nothing to Sync", systemImage: "checkmark.circle", description: Text(session.options.mode == .merge ? String(localized: "With these options, neither folder is missing anything.") : String(localized: "With these options, the destination already matches.")))
             }
         }
@@ -341,7 +555,8 @@ private struct OperationList: View {
                         operation: operation,
                         destinationName: session.options.mode == .merge ? viewModel.sideName(operation.destination) : nil,
                         color: color,
-                        isIncluded: !session.excluded.contains(operation.id)
+                        isIncluded: !session.excluded.contains(operation.id),
+                        newerSideName: operation.destinationIsNewer ? viewModel.sideName(operation.destination) : nil
                     ) { included in
                         viewModel.setBatchOperation(operation.id, included: included)
                     }
@@ -372,6 +587,8 @@ private struct OperationRow: View {
     let destinationName: String?
     let color: Color
     let isIncluded: Bool
+    /// For overwrites whose destination copy is newer: the destination's name.
+    var newerSideName: String? = nil
     let onToggle: @MainActor @Sendable (Bool) -> Void
 
     var body: some View {
@@ -409,6 +626,7 @@ private struct OperationRow: View {
         if let destinationName {
             parts.append(operation.destination == .left ? String(localized: "← to \(destinationName)") : String(localized: "→ to \(destinationName)"))
         }
+        if let destinationName = newerSideName { parts.append(String(localized: "Newer in “\(destinationName)”", comment: "Sync dry run: the file being replaced was changed more recently")) }
         if let previous = operation.previousPath { parts.append(String(localized: "from \(previous)")) }
         if operation.isFolder { parts.append(String(localized: "\(operation.fileCount) files")) }
         if operation.bytes > 0 { parts.append(DisplayFormat.byteCount(operation.bytes)) }
@@ -419,8 +637,48 @@ private struct OperationRow: View {
         switch operation.kind {
         case .rename: String(localized: "Rename")
         case .copy: operation.overwrites ? String(localized: "Update") : String(localized: "Add")
-        case .trash: String(localized: "Trash", comment: "Badge: the item will be moved to the Trash")
+        case .trash: operation.deletesPermanently
+            ? String(localized: "Delete", comment: "Badge: the item will be deleted permanently (the drive has no Trash)")
+            : String(localized: "Trash", comment: "Badge: the item will be moved to the Trash")
         }
+    }
+}
+
+/// A merge conflict: keep the left copy, the right copy, or neither, after looking at the diff.
+private struct ConflictRow: View {
+    let viewModel: DiffViewModel
+    let conflict: SyncConflict
+
+    var body: some View {
+        HStack(spacing: 10) {
+            FileIconView(name: (conflict.path as NSString).lastPathComponent, isDirectory: false, size: 20)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(conflict.path)
+                    .font(.callout.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Text(verbatim: "\(viewModel.sideName(.left)): \(DisplayFormat.date(conflict.leftModified)) · \(viewModel.sideName(.right)): \(DisplayFormat.date(conflict.rightModified))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 4)
+            Button("Open Diff") { viewModel.reviewConflict(conflict.path) }
+                .buttonStyle(.link)
+                .font(.caption)
+            Picker("Keep", selection: Binding(
+                get: { conflict.resolution },
+                set: { viewModel.resolveConflict(conflict.path, keeping: $0) }
+            )) {
+                Text("Skip").tag(Side?.none)
+                Text("Keep \(viewModel.sideName(.left))").tag(Side?.some(.left))
+                Text("Keep \(viewModel.sideName(.right))").tag(Side?.some(.right))
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+        .accessibilityElement(children: .contain)
     }
 }
 

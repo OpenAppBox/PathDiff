@@ -118,6 +118,7 @@ struct ImageDiffView: View {
                 }
                 .disabled(zoom <= 1)
                 .help("Zoom Out")
+                .accessibilityLabel("Zoom Out")
                 (zoom == 1 ? Text("Fit") : Text(verbatim: "\(Int(zoom))×"))
                     .font(.callout.weight(.medium).monospacedDigit())
                     .frame(minWidth: 34)
@@ -131,6 +132,7 @@ struct ImageDiffView: View {
                 }
                 .disabled(zoom >= 16)
                 .help("Zoom In")
+                .accessibilityLabel("Zoom In")
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
@@ -193,6 +195,7 @@ struct ImageDiffView: View {
             HStack(spacing: 5) {
                 Image(systemName: side == .left ? "l.square.fill" : "r.square.fill")
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
                 Text(viewModel.sideName(side))
                     .fontWeight(.semibold)
             }
@@ -237,10 +240,12 @@ struct ImageDiffView: View {
                 HStack(spacing: 0) {
                     ZoomableCanvas(size: canvasSize(comparison.left, comparison.leftInfo), zoom: zoom) { scale in
                         layer(comparison.left, comparison.leftInfo, scale: scale)
+                            .modifier(ImageAccessibility(label: imageLabel(.left), value: imageValue(comparison.leftInfo)))
                     }
                     Divider()
                     ZoomableCanvas(size: canvasSize(comparison.right, comparison.rightInfo), zoom: zoom) { scale in
                         layer(comparison.right, comparison.rightInfo, scale: scale)
+                            .modifier(ImageAccessibility(label: imageLabel(.right), value: imageValue(comparison.rightInfo)))
                     }
                 }
             case .swipe:
@@ -251,6 +256,7 @@ struct ImageDiffView: View {
                             .mask(alignment: .leading) {
                                 Rectangle().frame(width: sharedCanvasSize(comparison).width * scale * swipePosition)
                             }
+                            .modifier(ImageAccessibility(label: modeLabel, value: summary))
                         SwipeHandle(position: $swipePosition, width: sharedCanvasSize(comparison).width * scale)
                     }
                 }
@@ -261,11 +267,17 @@ struct ImageDiffView: View {
                             layer(comparison.left, comparison.leftInfo, scale: scale)
                             layer(comparison.right, comparison.rightInfo, scale: scale).opacity(onionOpacity)
                         }
+                        .modifier(ImageAccessibility(label: modeLabel, value: summary))
                     }
                     Divider()
                     HStack {
                         Text(viewModel.sideName(.left)).font(.caption)
                         Slider(value: $onionOpacity, in: 0...1)
+                            .accessibilityLabel(String(
+                                localized: "Blend from \(viewModel.sideName(.left)) to \(viewModel.sideName(.right))",
+                                comment: "VoiceOver label of the onion-skin slider; 0% shows only the first image, 100% only the second"
+                            ))
+                            .accessibilityValue("\(Int(onionOpacity * 100)) percent")
                         Text(viewModel.sideName(.right)).font(.caption)
                     }
                     .padding(.horizontal, 16)
@@ -287,9 +299,35 @@ struct ImageDiffView: View {
                                 .offset(x: bounds.minX * scale - 3, y: bounds.minY * scale - 3)
                         }
                     }
+                    .modifier(ImageAccessibility(label: modeLabel, value: differenceDescription(comparison)))
                 }
             }
         }
+    }
+
+    // MARK: Accessibility
+
+    private func imageLabel(_ side: Side) -> String {
+        String(localized: "Image in \(viewModel.sideName(side))", comment: "VoiceOver label of one side's image; the argument is the folder or file name")
+    }
+
+    private func imageValue(_ info: ImageInfo?) -> String {
+        info.map(details) ?? String(localized: "Missing or not a readable image")
+    }
+
+    /// For the modes that lay the two images over each other.
+    private var modeLabel: String {
+        String(localized: "Images compared: \(mode.title)", comment: "VoiceOver label of the image comparison; the argument is the mode, for example “Onion Skin”")
+    }
+
+    /// The summary, plus where the changes are.
+    private func differenceDescription(_ comparison: ImageComparison) -> String {
+        guard let bounds = comparison.changedBounds, comparison.changedPixels > 0 else { return summary }
+        let area = String(
+            localized: "Changes inside \(Int(bounds.width)) × \(Int(bounds.height)) px at \(Int(bounds.minX)), \(Int(bounds.minY))",
+            comment: "VoiceOver: the box around the changed pixels; its size, then its top-left corner in pixels from the image's top-left"
+        )
+        return summary + ". " + area
     }
 
     /// The image's displayed size, which can be larger than the decoded image (see `ImageInfo`).
@@ -346,6 +384,21 @@ private struct ZoomableCanvas<Content: View>: View {
                     .frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
             }
         }
+    }
+}
+
+/// Gives an image (or images laid over each other) a VoiceOver label and value; the images
+/// themselves are decorative.
+private struct ImageAccessibility: ViewModifier {
+    let label: String
+    let value: String
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: label))
+            .accessibilityValue(Text(verbatim: value))
+            .accessibilityAddTraits(.isImage)
     }
 }
 
